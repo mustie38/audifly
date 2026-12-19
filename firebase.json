@@ -1,0 +1,20 @@
+{
+  "auth": {
+    "providers": {
+      "emailPassword": true,
+      "googleSignIn": {
+        "oAuthBrandDisplayName": "Audifly",
+        "supportEmail": "mustafaguveninir3838@gmail.com",
+        "authorizedRedirectUris": [
+          "https://audifly-sync-3838.firebaseapp.com/__/auth/handler",
+          "http://localhost:43821/callback"
+        ]
+      }
+    }
+  },
+  "firestore": {
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json",
+    "location": "europe-west3"
+  }
+}

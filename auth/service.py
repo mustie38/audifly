@@ -214,6 +214,81 @@ def quick_start_user(username: str = "Misafir") -> tuple[bool, str]:
     return True, clean
 
 
+def find_user_by_firebase_uid(uid: str) -> str | None:
+    """Bu Firebase UID ile daha önce eşleştirilmiş yerel kullanıcı adını döner."""
+    target = (uid or "").strip()
+    if not target:
+        return None
+    users = _load_users()
+    for uname, entry in users.items():
+        if isinstance(entry, dict) and entry.get("firebase_uid") == target:
+            if is_valid_username(uname):
+                return uname
+    return None
+
+
+def suggest_username_from_email(email: str) -> str:
+    """E-posta adresinden geçerli bir varsayılan kullanıcı adı önerisi üretir."""
+    prefix = (email or "").split("@")[0]
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "", prefix).strip(".")
+    if len(cleaned) < 3:
+        cleaned = (cleaned + "_user")[:12]
+    cleaned = cleaned[:24].rstrip(".")
+    return cleaned if is_valid_username(cleaned) else "audifly_user"
+
+
+def login_or_create_google_user(
+    username: str,
+    *,
+    uid: str,
+    email: str,
+    refresh_token: str,
+    remember: bool = True,
+) -> tuple[bool, str]:
+    """Google ile giriş yapan kullanıcı için yerel profili oluşturur/bağlar
+    ve Firebase senkronizasyon bilgilerini ayarlarına yazar."""
+    clean = (username or "").strip()
+    if not is_valid_username(clean):
+        return (
+            False,
+            "Kullanıcı adı 3-32 karakter olmalı; yalnızca harf, rakam, '.', '_' ve '-' içerebilir.",
+        )
+    users = _load_users()
+    existing = users.get(clean)
+    if existing is None:
+        salt, pw_hash = _hash_password(secrets.token_hex(16))
+        users[clean] = {
+            "salt": salt,
+            "password_hash": pw_hash,
+            "firebase_uid": uid,
+            "google_email": email,
+        }
+    elif isinstance(existing, dict):
+        # Mevcut yerel profil varsa (aynı kullanıcı kendi profilini Google'a bağlıyorsa) eşleştir
+        existing["firebase_uid"] = uid
+        existing["google_email"] = email
+    else:
+        return False, "Profil kaydı okunamadı."
+
+    if not _save_users(users):
+        return False, "Kullanıcı kaydı yazılamadı."
+
+    try:
+        paths = user_data_paths(clean)
+        paths.ensure_dirs()
+        settings = load_settings_for(paths)
+        settings["firebase_sync_enabled"] = True
+        settings["firebase_email"] = email
+        settings["firebase_uid"] = uid
+        settings["firebase_refresh_token"] = refresh_token
+        save_settings_for(paths, settings)
+    except OSError as e:
+        return False, f"Profil klasörü hazırlanamadı: {e}"
+
+    save_last_session(clean, remember)
+    return True, clean
+
+
 SETTINGS_VERSION = 2
 
 # anahtar -> (tip, min, max). Bozuk/aralık dışı değerler varsayılana döner.

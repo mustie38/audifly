@@ -25,24 +25,30 @@ class AudiflyMobileApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Audifly',
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        useMaterial3: true,
-        brightness: Brightness.dark,
-        scaffoldBackgroundColor: const Color(0xFF0A0A14),
-        colorScheme: const ColorScheme.dark(
-          primary: Color(0xFF7C6CF6),
-          secondary: Color(0xFF8B5CF6),
-          surface: Color(0xFF161622),
-        ),
-        appBarTheme: const AppBarTheme(
-          backgroundColor: Color(0xFF0A0A14),
-          elevation: 0,
-        ),
-      ),
-      home: HomeScreen(controller: controller),
+    return AnimatedBuilder(
+      animation: controller,
+      builder: (_, _) {
+        final t = controller.theme;
+        return MaterialApp(
+          title: 'Audifly',
+          debugShowCheckedModeBanner: false,
+          theme: ThemeData(
+            useMaterial3: true,
+            brightness: Brightness.dark,
+            scaffoldBackgroundColor: t.bg,
+            colorScheme: ColorScheme.dark(
+              primary: t.accent,
+              secondary: t.accentLight,
+              surface: t.surface,
+            ),
+            appBarTheme: AppBarTheme(
+              backgroundColor: t.bg,
+              elevation: 0,
+            ),
+          ),
+          home: HomeScreen(controller: controller),
+        );
+      },
     );
   }
 }

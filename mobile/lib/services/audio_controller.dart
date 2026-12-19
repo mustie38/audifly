@@ -1,14 +1,21 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:just_audio_background/just_audio_background.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../models/app_theme.dart';
 import '../models/track.dart';
+import 'firebase_sync_service.dart';
 import 'lyrics_service.dart';
+import 'radio_service.dart';
 import 'telegram_service.dart';
+import 'youtube_search_service.dart';
 
 enum AudiflyRepeatMode { off, all, one }
 
@@ -29,19 +36,58 @@ class AudioController extends ChangeNotifier {
   static const _kChatId = 'tg_chat_id';
   static const _kPlaylists = 'cached_playlists_v1';
   static const _kLiked = 'liked_track_ids_v1';
+  static const _kRecent = 'recent_track_ids_v1';
+  static const _kCustomPlaylists = 'custom_playlists_v1';
+  static const _kPlayCounts = 'play_counts_v1';
+  static const _kTotalListenSec = 'total_listen_sec_v1';
+  static const _kThemeKey = 'theme_key_v1';
+  static const _kLastTrackId = 'last_track_id_v1';
+  static const _kLastPosMs = 'last_pos_ms_v1';
+  static const _kAutoCache = 'auto_cache_on_play_v1';
+  static const _kFavRadios = 'favorite_radios_v1';
+  static const _kEqEnabled = 'eq_enabled_v1';
+  static const _kEqPreset = 'eq_preset_v1';
+  static const _kLoudnessDb = 'loudness_db_v1';
+  static const _kFbEmail = 'firebase_email_v1';
+  static const _kFbUid = 'firebase_uid_v1';
+  static const _kFbUsername = 'firebase_username_v1';
+  static const _kFbDisplayName = 'firebase_display_name_v1';
+  static const _kFbBio = 'firebase_bio_v1';
+  static const _kFbAvatarEmoji = 'firebase_avatar_emoji_v1';
+  static const _kFbAvatarColor = 'firebase_avatar_color_v1';
+  static const _kFbRefreshToken = 'firebase_refresh_token_v1';
+  static const _shareChannel = MethodChannel('com.mustiefly.audifly/share');
+
+  static const Map<String, List<double>> eqPresets = {
+    'Düz': [0.0, 0.0, 0.0, 0.0, 0.0],
+    'Bass Boost': [0.75, 0.45, 0.0, -0.1, 0.15],
+    'Pop': [0.2, 0.35, 0.4, 0.25, 0.2],
+    'Rock': [0.5, 0.2, -0.15, 0.35, 0.55],
+    'Vokal': [-0.25, 0.15, 0.55, 0.45, 0.1],
+    'Gece': [-0.55, -0.2, 0.3, 0.25, -0.15],
+  };
 
   final TelegramService telegram;
   final MobileLyricsService lyrics;
-  final AudioPlayer player = AudioPlayer();
+  final MobileRadioService radio;
+  final FirebaseSyncService firebase;
+  final MobileYouTubeSearchService youtubeSearch;
+  final FlutterSecureStorage _secureStorage;
+  final AndroidEqualizer equalizer = AndroidEqualizer();
+  final AndroidLoudnessEnhancer loudness = AndroidLoudnessEnhancer();
+  late final AudioPlayer player;
 
   String botToken = '';
   String chatId = '';
   List<AudiflyPlaylist> _rawPlaylists = const [];
-  int activePlaylistIndex = 0;
+  String _activePlaylistName = '';
 
   List<AudiflyTrack> _queue = const [];
   final List<AudiflyTrack> upNextQueue = [];
   int _currentIndex = -1;
+  int _playGeneration = 0;
+  int _syncGeneration = 0;
+  int _fadeGen = 0;
   AudiflyTrack? _currentTrackOverride;
 
   bool isLoadingTrack = false;
@@ -49,10 +95,33 @@ class AudioController extends ChangeNotifier {
   bool shuffle = false;
   AudiflyRepeatMode repeatMode = AudiflyRepeatMode.off;
   AudiflySpeedMode speedMode = AudiflySpeedMode.normal;
+  bool eqEnabled = false;
+  String activeEqPreset = 'Düz';
+  double loudnessBoostDb = 0.0; // 0.0 .. 10.0 dB AndroidLoudnessEnhancer
+  bool autoCacheOnPlay = false; // varsayılan: indirmeden doğrudan akıt (0 MB yer)
+  RadioStation? currentRadio;
+  final List<RadioStation> favoriteRadios = [];
   String? statusBanner;
 
   final Set<String> cachedTrackIds = {};
   final Set<String> likedTrackIds = {};
+  final List<String> recentTrackIds = [];
+  final Map<String, List<String>> customPlaylists = {}; // name -> [trackIds]
+  final Map<String, int> playCounts = {};               // trackId -> count
+  int totalListenSeconds = 0;
+  AudiflyTheme theme = AudiflyTheme.all.first;
+  int _pendingResumeMs = 0;
+  Timer? _sessionSaveTimer;
+  Timer? _fbPushTimer;
+  Timer? _fbPollTimer;
+  RemotePlaybackState? remotePlayback;
+  bool isFirebaseSyncing = false;
+  String firebaseUsername = '';
+  String profileDisplayName = '';
+  String profileBio = '';
+  String profileAvatarEmoji = '🎧';
+  String profileAvatarColor = '#FF7A3D';
+  int _lastLocalLibraryEditMs = 0;
   final Set<String> _prefetching = {};
 
   // Toplu çevrimdışı indirme durumu
@@ -68,42 +137,136 @@ class AudioController extends ChangeNotifier {
 
   final Random _rng = Random();
   StreamSubscription<PlayerState>? _stateSub;
+  StreamSubscription<PlaybackEvent>? _playerErrorSub;
+  DateTime? _lastListenTick;
 
   AudioController({
     TelegramService? telegramService,
     MobileLyricsService? lyricsService,
+    MobileRadioService? radioService,
+    FirebaseSyncService? firebaseService,
+    MobileYouTubeSearchService? youtubeSearchService,
+    FlutterSecureStorage? secureStorage,
+    AudioPlayer? audioPlayer,
   })  : telegram = telegramService ?? TelegramService(),
-        lyrics = lyricsService ?? MobileLyricsService() {
+        lyrics = lyricsService ?? MobileLyricsService(),
+        radio = radioService ?? MobileRadioService(),
+        firebase = firebaseService ?? FirebaseSyncService(),
+        youtubeSearch = youtubeSearchService ?? MobileYouTubeSearchService(),
+        _secureStorage = secureStorage ?? const FlutterSecureStorage() {
+    player = audioPlayer ??
+        AudioPlayer(
+          audioPipeline: AudioPipeline(androidAudioEffects: [equalizer, loudness]),
+        );
     _stateSub = player.playerStateStream.listen((state) {
+      if (state.playing) {
+        _lastListenTick ??= DateTime.now();
+      } else {
+        _flushListenDelta();
+        if (state.processingState == ProcessingState.idle ||
+            state.processingState == ProcessingState.ready) {
+          _persistSessionState();
+        }
+      }
       if (state.processingState == ProcessingState.completed) {
         _handleTrackCompleted();
       }
       notifyListeners();
     });
+    _playerErrorSub = player.playbackEventStream.listen(
+      (_) {},
+      onError: (Object e, StackTrace _) {
+        statusBanner =
+            'Oynatma hatası: ${TelegramService.redact(e.toString(), botToken)}';
+        isLoadingTrack = false;
+        notifyListeners();
+      },
+    );
+  }
+
+  void _flushListenDelta() {
+    final prev = _lastListenTick;
+    _lastListenTick = null;
+    if (prev == null) return;
+    final secs = DateTime.now().difference(prev).inSeconds;
+    if (secs > 0 && secs < 3600) {
+      totalListenSeconds += secs;
+    }
   }
 
   bool get isConfigured =>
       botToken.trim().isNotEmpty && chatId.trim().isNotEmpty;
 
-  /// Tüm listeler + beğenilen şarkılar varsa otomatik "❤️ Beğenilenler" listesi.
+  /// Tüm listeler + beğenilenler + son çalınanlar otomatik listeleri.
   List<AudiflyPlaylist> get playlists {
     if (_rawPlaylists.isEmpty) return const [];
     final allTracks = _rawPlaylists.first.tracks;
+    final byId = {for (final t in allTracks) t.trackId: t};
+    final result = <AudiflyPlaylist>[_rawPlaylists.first];
+
+    // Günlük Mix: tarihe göre deterministik günlük 20 şarkılık karışım
+    if (allTracks.length >= 5) {
+      final now = DateTime.now();
+      final daySeed = now.year * 10000 + now.month * 100 + now.day;
+      final daily = List<AudiflyTrack>.from(allTracks)..shuffle(Random(daySeed));
+      result.add(AudiflyPlaylist(
+        name: '✨ Günlük Mix',
+        tracks: daily.take(20).toList(),
+      ));
+    }
+
     final likedTracks =
         allTracks.where((t) => likedTrackIds.contains(t.trackId)).toList();
-    if (likedTracks.isEmpty) return _rawPlaylists;
-    return [
-      _rawPlaylists.first,
-      AudiflyPlaylist(name: '❤️ Beğenilenler', tracks: likedTracks),
-      ..._rawPlaylists.skip(1),
-    ];
+    if (likedTracks.isNotEmpty) {
+      result.add(AudiflyPlaylist(name: '❤️ Beğenilenler', tracks: likedTracks));
+    }
+
+    final recentTracks = recentTrackIds
+        .map((id) => byId[id])
+        .whereType<AudiflyTrack>()
+        .toList();
+    if (recentTracks.isNotEmpty) {
+      result.add(AudiflyPlaylist(name: '🕒 Son Çalınanlar', tracks: recentTracks));
+    }
+
+    final topTracks = playCounts.entries
+        .where((e) => e.value > 0 && byId.containsKey(e.key))
+        .toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    if (topTracks.isNotEmpty) {
+      result.add(AudiflyPlaylist(
+        name: '🔥 En Çok Dinlenenler',
+        tracks: topTracks.take(30).map((e) => byId[e.key]!).toList(),
+      ));
+    }
+
+    for (final entry in customPlaylists.entries) {
+      final tracks = entry.value
+          .map((id) => byId[id])
+          .whereType<AudiflyTrack>()
+          .toList();
+      result.add(AudiflyPlaylist(name: '📂 ${entry.key}', tracks: tracks));
+    }
+
+    result.addAll(_rawPlaylists.skip(1));
+    return result;
+  }
+
+  List<AudiflyTrack> get allArchiveTracks =>
+      _rawPlaylists.isNotEmpty ? _rawPlaylists.first.tracks : const [];
+
+  int get activePlaylistIndex {
+    final pls = playlists;
+    if (pls.isEmpty) return 0;
+    if (_activePlaylistName.isEmpty) return 0;
+    final idx = pls.indexWhere((p) => p.name == _activePlaylistName);
+    return idx >= 0 ? idx : 0;
   }
 
   AudiflyPlaylist? get activePlaylist {
     final pls = playlists;
     if (pls.isEmpty) return null;
-    final idx = activePlaylistIndex.clamp(0, pls.length - 1);
-    return pls[idx];
+    return pls[activePlaylistIndex];
   }
 
   AudiflyTrack? get currentTrack =>
@@ -111,6 +274,14 @@ class AudioController extends ChangeNotifier {
       (_currentIndex >= 0 && _currentIndex < _queue.length
           ? _queue[_currentIndex]
           : null);
+
+  AudiflyTrack? get nextTrackPreview {
+    if (upNextQueue.isNotEmpty) return upNextQueue.first;
+    if (_queue.isEmpty) return null;
+    if (_currentIndex + 1 < _queue.length) return _queue[_currentIndex + 1];
+    if (repeatMode == AudiflyRepeatMode.all) return _queue.first;
+    return null;
+  }
 
   bool get isPlaying => player.playing;
 
@@ -126,7 +297,19 @@ class AudioController extends ChangeNotifier {
 
   Future<void> init() async {
     final prefs = await SharedPreferences.getInstance();
-    botToken = prefs.getString(_kToken) ?? '';
+    String secureToken = '';
+    try {
+      secureToken = (await _secureStorage.read(key: _kToken)) ?? '';
+    } catch (_) {}
+    final legacyToken = prefs.getString(_kToken) ?? '';
+    if (secureToken.isEmpty && legacyToken.isNotEmpty) {
+      secureToken = legacyToken;
+      try {
+        await _secureStorage.write(key: _kToken, value: legacyToken);
+        await prefs.remove(_kToken);
+      } catch (_) {}
+    }
+    botToken = secureToken;
     chatId = prefs.getString(_kChatId) ?? '';
     final rawPl = prefs.getString(_kPlaylists);
     if (rawPl != null && rawPl.isNotEmpty) {
@@ -138,15 +321,444 @@ class AudioController extends ChangeNotifier {
     if (savedLiked != null) {
       likedTrackIds.addAll(savedLiked);
     }
+    final savedRecent = prefs.getStringList(_kRecent);
+    if (savedRecent != null) {
+      recentTrackIds
+        ..clear()
+        ..addAll(savedRecent);
+    }
+    final savedCustom = prefs.getString(_kCustomPlaylists);
+    if (savedCustom != null && savedCustom.isNotEmpty) {
+      try {
+        final m = jsonDecode(savedCustom);
+        if (m is Map) {
+          for (final e in m.entries) {
+            if (e.value is List) {
+              customPlaylists[e.key.toString()] =
+                  (e.value as List).map((x) => x.toString()).toList();
+            }
+          }
+        }
+      } catch (_) {}
+    }
+    final savedCounts = prefs.getString(_kPlayCounts);
+    if (savedCounts != null && savedCounts.isNotEmpty) {
+      try {
+        final m = jsonDecode(savedCounts);
+        if (m is Map) {
+          for (final e in m.entries) {
+            final v = (e.value as num?)?.toInt() ?? 0;
+            if (v > 0) playCounts[e.key.toString()] = v;
+          }
+        }
+      } catch (_) {}
+    }
+    totalListenSeconds = prefs.getInt(_kTotalListenSec) ?? 0;
+    theme = AudiflyTheme.byKey(prefs.getString(_kThemeKey) ?? 'audifly');
+    autoCacheOnPlay = prefs.getBool(_kAutoCache) ?? false;
+    eqEnabled = prefs.getBool(_kEqEnabled) ?? false;
+    activeEqPreset = prefs.getString(_kEqPreset) ?? 'Düz';
+    loudnessBoostDb = (prefs.getDouble(_kLoudnessDb) ?? 0.0).clamp(0.0, 10.0);
+    if (loudnessBoostDb > 0.1) {
+      setLoudnessBoost(loudnessBoostDb);
+    }
+    if (eqEnabled) {
+      setEqEnabled(true);
+    }
+    final rawRadios = prefs.getString(_kFavRadios);
+    if (rawRadios != null && rawRadios.isNotEmpty) {
+      try {
+        favoriteRadios
+          ..clear()
+          ..addAll(RadioStation.decodeList(rawRadios));
+      } catch (_) {}
+    }
+
+    // Oturum geri yükleme: son çalınan şarkıyı mini oynatıcıda hazır tut
+    final lastId = prefs.getString(_kLastTrackId);
+    final lastPos = prefs.getInt(_kLastPosMs) ?? 0;
+    if (lastId != null && allArchiveTracks.isNotEmpty) {
+      final idx = allArchiveTracks.indexWhere((t) => t.trackId == lastId);
+      if (idx >= 0) {
+        _queue = List<AudiflyTrack>.from(allArchiveTracks);
+        _currentIndex = idx;
+        _pendingResumeMs = lastPos;
+      }
+    }
+
+    _sessionSaveTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (player.playing) {
+        _flushListenDelta();
+        _lastListenTick = DateTime.now();
+        _persistSessionState();
+      }
+    });
+
     await _refreshCachedIds();
+    await _initShareChannel();
+
+    // Firebase oturumunu geri yükle
+    final fbEmail = prefs.getString(_kFbEmail) ?? '';
+    final fbUid = prefs.getString(_kFbUid) ?? '';
+    firebaseUsername = prefs.getString(_kFbUsername) ?? '';
+    profileDisplayName = prefs.getString(_kFbDisplayName) ?? '';
+    profileBio = prefs.getString(_kFbBio) ?? '';
+    profileAvatarEmoji = prefs.getString(_kFbAvatarEmoji) ?? '🎧';
+    profileAvatarColor = prefs.getString(_kFbAvatarColor) ?? '#FF7A3D';
+    String fbRt = '';
+    try {
+      fbRt = (await _secureStorage.read(key: _kFbRefreshToken)) ?? '';
+    } catch (_) {}
+    if (fbUid.isNotEmpty && fbRt.isNotEmpty) {
+      firebase.restoreSession(email: fbEmail, uid: fbUid, refreshToken: fbRt);
+      _startFirebasePolling();
+      unawaited(syncWithFirebase(silent: true));
+    }
+
     notifyListeners();
+
+    // Açılışta arka planda sessizce Telegram'dan yeni şarkıları çek
+    if (isConfigured) {
+      _silentStartupSync();
+    }
+  }
+
+  Future<void> _silentStartupSync() async {
+    final gen = ++_syncGeneration;
+    try {
+      final before = allArchiveTracks.length;
+      final res = await telegram.syncFromTelegram(botToken, chatId);
+      if (gen != _syncGeneration) return; // Daha yeni bir manuel sync başladı
+      if (res.ok) {
+        _rawPlaylists = res.playlists;
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString(
+            _kPlaylists, AudiflyPlaylist.encodeList(_rawPlaylists));
+        await _refreshCachedIds();
+        if (gen != _syncGeneration) return;
+        final after = allArchiveTracks.length;
+        if (after > before) {
+          statusBanner =
+              '✈️ ${after - before} yeni şarkı Telegram\'dan otomatik senkronize edildi!';
+        }
+        notifyListeners();
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _persistSessionState() async {
+    final t = currentTrack;
+    if (t == null) return;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_kTotalListenSec, totalListenSeconds);
+    if (currentRadio == null) {
+      await prefs.setString(_kLastTrackId, t.trackId);
+      await prefs.setInt(_kLastPosMs, player.position.inMilliseconds);
+    }
+  }
+
+  Future<void> setTheme(String key) async {
+    theme = AudiflyTheme.byKey(key);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kThemeKey, theme.key);
+    notifyListeners();
+  }
+
+  Future<void> setAutoCacheOnPlay(bool enabled) async {
+    autoCacheOnPlay = enabled;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kAutoCache, enabled);
+    notifyListeners();
+  }
+
+  // --- Yerel Özel Çalma Listeleri ---
+  Future<bool> createCustomPlaylist(String name) async {
+    final clean = name.trim();
+    if (clean.isEmpty || customPlaylists.containsKey(clean)) return false;
+    customPlaylists[clean] = [];
+    await _saveCustomPlaylists();
+    statusBanner = '📂 "$clean" listesi oluşturuldu.';
+    notifyListeners();
+    return true;
+  }
+
+  Future<void> deleteCustomPlaylist(String name) async {
+    if (customPlaylists.remove(name) != null) {
+      await _saveCustomPlaylists();
+      if (_activePlaylistName == '📂 $name') _activePlaylistName = '';
+      statusBanner = '🗑️ "$name" listesi silindi.';
+      notifyListeners();
+    }
+  }
+
+  Future<bool> renameCustomPlaylist(String oldName, String newName) async {
+    final clean = newName.trim();
+    if (clean.isEmpty || clean == oldName || customPlaylists.containsKey(clean)) {
+      return false;
+    }
+    final tracks = customPlaylists.remove(oldName);
+    if (tracks == null) return false;
+    customPlaylists[clean] = tracks;
+    if (_activePlaylistName == '📂 $oldName') {
+      _activePlaylistName = '📂 $clean';
+    }
+    await _saveCustomPlaylists();
+    statusBanner = '✏️ Liste "$clean" olarak yeniden adlandırıldı.';
+    notifyListeners();
+    return true;
+  }
+
+  Future<void> removeTrackFromCustomPlaylist(
+      String name, AudiflyTrack track) async {
+    final list = customPlaylists[name];
+    if (list == null) return;
+    if (list.remove(track.trackId)) {
+      await _saveCustomPlaylists();
+      statusBanner = '✖ "$name" listesinden çıkarıldı: ${track.title}';
+      notifyListeners();
+    }
+  }
+
+  /// Seçili şarkıdan yola çıkarak aynı sanatçı + arşiv karışımı akıllı radyo başlatır.
+  Future<void> startSongRadio(AudiflyTrack seed) async {
+    final all = allArchiveTracks;
+    if (all.isEmpty) return;
+    final sameArtist = seed.artist.trim().isNotEmpty
+        ? all
+            .where((t) =>
+                t.trackId != seed.trackId &&
+                t.artist.trim().toLowerCase() ==
+                    seed.artist.trim().toLowerCase())
+            .toList()
+        : <AudiflyTrack>[];
+    final others = all
+        .where((t) =>
+            t.trackId != seed.trackId &&
+            !sameArtist.any((s) => s.trackId == t.trackId))
+        .toList()
+      ..shuffle(_rng);
+    sameArtist.shuffle(_rng);
+    final radioQueue = <AudiflyTrack>[
+      seed,
+      ...sameArtist.take(8),
+      ...others.take(25),
+    ];
+    statusBanner = '📻 Şarkı Radyosu başlatıldı: ${seed.title}';
+    await playFromPlaylist(radioQueue, 0);
+  }
+
+  List<({String artist, int count, String? thumb})> get allArtistsSummary {
+    final Map<String, ({int count, String? thumb})> map = {};
+    for (final t in allArchiveTracks) {
+      final a = t.artist.trim();
+      if (a.isEmpty) continue;
+      final prev = map[a];
+      map[a] = (
+        count: (prev?.count ?? 0) + 1,
+        thumb: prev?.thumb ?? t.thumbnailUrl,
+      );
+    }
+    final list = map.entries
+        .map((e) => (artist: e.key, count: e.value.count, thumb: e.value.thumb))
+        .toList()
+      ..sort((a, b) => b.count.compareTo(a.count));
+    return list;
+  }
+
+  Future<void> addTrackToCustomPlaylist(String name, AudiflyTrack track) async {
+    final list = customPlaylists[name];
+    if (list == null) return;
+    if (!list.contains(track.trackId)) {
+      list.add(track.trackId);
+      await _saveCustomPlaylists();
+      statusBanner = '📂 "$name" listesine eklendi: ${track.title}';
+    } else {
+      statusBanner = 'Bu şarkı zaten "$name" listesinde var.';
+    }
+    notifyListeners();
+  }
+
+  Future<void> _saveCustomPlaylists() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kCustomPlaylists, jsonEncode(customPlaylists));
+    _scheduleFirebasePush();
+  }
+
+  Future<void> _initShareChannel() async {
+    _shareChannel.setMethodCallHandler((call) async {
+      if (call.method == 'onSharedText' && call.arguments is String) {
+        await handleSharedText(call.arguments as String);
+      }
+    });
+    try {
+      final initial =
+          await _shareChannel.invokeMethod<String>('getInitialSharedText');
+      if (initial != null && initial.trim().isNotEmpty) {
+        await handleSharedText(initial);
+      }
+    } catch (_) {
+      // Test ortamı veya desteklenmeyen platform
+    }
+  }
+
+  Future<void> handleSharedText(String sharedText) async {
+    final text = sharedText.trim();
+    if (text.isEmpty) return;
+    if (!isConfigured) {
+      statusBanner = 'Önce Ayarlar\'dan Telegram Bot Token ve Chat ID gir.';
+      notifyListeners();
+      return;
+    }
+    final ok = await telegram.sendLinkToGroup(botToken, chatId, text);
+    statusBanner = ok
+        ? '📲 Paylaşılan link Telegram grubuna gönderildi!'
+        : '🔴 Paylaşılan link gönderilemedi.';
+    notifyListeners();
+  }
+
+  Future<void> _recordRecent(AudiflyTrack track) async {
+    recentTrackIds.remove(track.trackId);
+    recentTrackIds.insert(0, track.trackId);
+    if (recentTrackIds.length > 30) {
+      recentTrackIds.removeRange(30, recentTrackIds.length);
+    }
+    playCounts[track.trackId] = (playCounts[track.trackId] ?? 0) + 1;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(_kRecent, recentTrackIds);
+    await prefs.setString(_kPlayCounts, jsonEncode(playCounts));
+    await prefs.setString(_kLastTrackId, track.trackId);
+    await prefs.setInt(_kLastPosMs, 0);
+    _scheduleFirebasePush();
+  }
+
+  Future<void> setEqEnabled(bool enabled) async {
+    eqEnabled = enabled;
+    try {
+      await equalizer.setEnabled(enabled);
+    } catch (_) {}
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kEqEnabled, enabled);
+    notifyListeners();
+  }
+
+  Future<void> applyEqPreset(String presetName) async {
+    final ratios = eqPresets[presetName];
+    if (ratios == null) return;
+    activeEqPreset = presetName;
+    try {
+      final params = await equalizer.parameters;
+      final bands = params.bands;
+      final maxDb = params.maxDecibels;
+      final minDb = params.minDecibels;
+      for (int i = 0; i < bands.length; i++) {
+        final r = i < ratios.length ? ratios[i] : 0.0;
+        final gain = r >= 0 ? r * maxDb : r * minDb.abs();
+        await bands[i].setGain(gain.clamp(minDb, maxDb));
+      }
+      if (!eqEnabled && presetName != 'Düz') {
+        eqEnabled = true;
+        await equalizer.setEnabled(true);
+      }
+    } catch (_) {}
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kEqPreset, activeEqPreset);
+    await prefs.setBool(_kEqEnabled, eqEnabled);
+    notifyListeners();
+  }
+
+  Future<void> setLoudnessBoost(double db) async {
+    loudnessBoostDb = db.clamp(0.0, 10.0);
+    try {
+      await loudness.setEnabled(loudnessBoostDb > 0.1);
+      await loudness.setTargetGain(loudnessBoostDb);
+    } catch (_) {}
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(_kLoudnessDb, loudnessBoostDb);
+    notifyListeners();
+  }
+
+  bool isFavoriteRadio(String id) => favoriteRadios.any((r) => r.id == id);
+
+  Future<void> toggleFavoriteRadio(RadioStation station) async {
+    final idx = favoriteRadios.indexWhere((r) => r.id == station.id);
+    if (idx >= 0) {
+      favoriteRadios.removeAt(idx);
+    } else {
+      favoriteRadios.insert(0, station);
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kFavRadios, RadioStation.encodeList(favoriteRadios));
+    notifyListeners();
+  }
+
+  Future<void> playRadioStation(RadioStation station) async {
+    final gen = ++_playGeneration;
+    _pendingResumeMs = 0;
+    currentRadio = station;
+    _currentTrackOverride = AudiflyTrack(
+      trackId: 'radio_${station.id}',
+      fileId: '',
+      title: station.name,
+      artist: station.country.isNotEmpty ? '📻 ${station.country}' : '📻 Canlı Radyo',
+      thumbnailUrl: station.favicon,
+    );
+    isLoadingTrack = true;
+    statusBanner = '📻 Bağlanıyor: ${station.name}';
+    notifyListeners();
+    try {
+      final tag = MediaItem(
+        id: 'radio_${station.id}',
+        title: station.name,
+        artist: '📻 Canlı Radyo',
+        artUri: (station.favicon != null && station.favicon!.startsWith('http'))
+            ? Uri.tryParse(station.favicon!)
+            : null,
+      );
+      await player.setAudioSource(
+        AudioSource.uri(Uri.parse(station.streamUrl), tag: tag),
+      );
+      if (gen != _playGeneration) return;
+      await player.setSpeed(1.0);
+      await player.setPitch(1.0);
+      _fadeGen++;
+      await player.setVolume(1.0);
+      await player.play();
+      statusBanner = '📻 Canlı: ${station.name}';
+    } catch (e) {
+      if (gen == _playGeneration) {
+        statusBanner = '🔴 Radyo açılamadı: ${station.name}';
+      }
+    } finally {
+      if (gen == _playGeneration) {
+        isLoadingTrack = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> deleteSingleOfflineCache(AudiflyTrack track) async {
+    final ok = await telegram.deleteCachedFile(track.trackId);
+    if (ok) {
+      cachedTrackIds.remove(track.trackId);
+      statusBanner = '🗑️ Telefondan temizlendi (Telegram\'da duruyor): ${track.title}';
+      notifyListeners();
+    }
   }
 
   Future<void> saveCredentials(String token, String cid) async {
     botToken = token.trim();
     chatId = cid.trim();
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_kToken, botToken);
+    try {
+      if (botToken.isNotEmpty) {
+        await _secureStorage.write(key: _kToken, value: botToken);
+      } else {
+        await _secureStorage.delete(key: _kToken);
+      }
+      await prefs.remove(_kToken);
+    } catch (_) {
+      await prefs.setString(_kToken, botToken);
+    }
     await prefs.setString(_kChatId, chatId);
     notifyListeners();
   }
@@ -154,7 +766,7 @@ class AudioController extends ChangeNotifier {
   void selectPlaylist(int index) {
     final pls = playlists;
     if (index < 0 || index >= pls.length) return;
-    activePlaylistIndex = index;
+    _activePlaylistName = pls[index].name;
     notifyListeners();
   }
 
@@ -166,6 +778,7 @@ class AudioController extends ChangeNotifier {
     }
     final prefs = await SharedPreferences.getInstance();
     await prefs.setStringList(_kLiked, likedTrackIds.toList());
+    _scheduleFirebasePush();
     notifyListeners();
   }
 
@@ -188,6 +801,45 @@ class AudioController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void reorderQueue(int oldIndex, int newIndex) {
+    if (oldIndex < 0 || oldIndex >= upNextQueue.length) return;
+    if (newIndex < 0 || newIndex >= upNextQueue.length) return;
+    final item = upNextQueue.removeAt(oldIndex);
+    upNextQueue.insert(newIndex, item);
+    notifyListeners();
+  }
+
+  Future<bool> saveQueueAsPlaylist(String name) async {
+    final clean = name.trim();
+    if (clean.isEmpty || upNextQueue.isEmpty) return false;
+    final ids = <String>[];
+    if (currentTrack != null) ids.add(currentTrack!.trackId);
+    for (final t in upNextQueue) {
+      if (!ids.contains(t.trackId)) ids.add(t.trackId);
+    }
+    customPlaylists[clean] = ids;
+    await _saveCustomPlaylists();
+    statusBanner = '📂 Kuyruk "$clean" listesi olarak kaydedildi (${ids.length} şarkı).';
+    notifyListeners();
+    return true;
+  }
+
+  Future<void> seekRelative(Duration offset) async {
+    final dur = player.duration;
+    var target = player.position + offset;
+    if (target < Duration.zero) target = Duration.zero;
+    if (dur != null && target > dur) target = dur;
+    await player.seek(target);
+  }
+
+  List<AudiflyTrack> tracksByArtist(String artist) {
+    final target = artist.trim().toLowerCase();
+    if (target.isEmpty) return const [];
+    return allArchiveTracks
+        .where((t) => t.artist.trim().toLowerCase() == target)
+        .toList();
+  }
+
   void clearQueue() {
     upNextQueue.clear();
     notifyListeners();
@@ -195,6 +847,7 @@ class AudioController extends ChangeNotifier {
 
   Future<void> playFromUpNext(int index) async {
     if (index < 0 || index >= upNextQueue.length) return;
+    _pendingResumeMs = 0;
     final track = upNextQueue.removeAt(index);
     _currentTrackOverride = track;
     await _playTrack(track);
@@ -202,14 +855,15 @@ class AudioController extends ChangeNotifier {
 
   // --- Senkronizasyon ---
   Future<SyncResult> syncFromTelegram() async {
+    final gen = ++_syncGeneration;
     isSyncing = true;
     statusBanner = 'Telegram\'dan senkronize ediliyor…';
     notifyListeners();
     try {
       final res = await telegram.syncFromTelegram(botToken, chatId);
+      if (gen != _syncGeneration) return res;
       if (res.ok) {
         _rawPlaylists = res.playlists;
-        if (activePlaylistIndex >= playlists.length) activePlaylistIndex = 0;
         final prefs = await SharedPreferences.getInstance();
         await prefs.setString(
             _kPlaylists, AudiflyPlaylist.encodeList(_rawPlaylists));
@@ -218,8 +872,10 @@ class AudioController extends ChangeNotifier {
       statusBanner = res.message;
       return res;
     } finally {
-      isSyncing = false;
-      notifyListeners();
+      if (gen == _syncGeneration) {
+        isSyncing = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -237,9 +893,11 @@ class AudioController extends ChangeNotifier {
   // --- Oynatma + Arka Plan Ön Yükleme ---
   Future<void> playFromPlaylist(List<AudiflyTrack> tracks, int index) async {
     if (index < 0 || index >= tracks.length) return;
+    _pendingResumeMs = 0;
+    currentRadio = null;
+    _currentTrackOverride = null;
     _queue = List<AudiflyTrack>.from(tracks);
     _currentIndex = index;
-    _currentTrackOverride = null;
     await _playTrack(_queue[_currentIndex]);
   }
 
@@ -251,45 +909,80 @@ class AudioController extends ChangeNotifier {
   }
 
   Future<void> _playTrack(AudiflyTrack track) async {
+    final gen = ++_playGeneration;
+    currentRadio = null;
     isLoadingTrack = true;
     statusBanner = null;
     notifyListeners();
     try {
-      final file = await telegram.resolveLocalAudioFile(botToken, track);
-      if (file == null) {
-        statusBanner = 'Şarkı Telegram\'dan indirilemedi: ${track.title}';
-        isLoadingTrack = false;
-        notifyListeners();
-        return;
-      }
-      cachedTrackIds.add(track.trackId);
-
       final artUri = (track.thumbnailUrl != null &&
               track.thumbnailUrl!.startsWith('http'))
           ? Uri.tryParse(track.thumbnailUrl!)
           : null;
-
-      final source = AudioSource.file(
-        file.path,
-        tag: MediaItem(
-          id: track.trackId,
-          title: track.title,
-          artist: track.artist.isNotEmpty ? track.artist : 'Audifly',
-          duration: track.durationSeconds > 0
-              ? Duration(seconds: track.durationSeconds)
-              : null,
-          artUri: artUri,
-        ),
+      final tag = MediaItem(
+        id: track.trackId,
+        title: track.title,
+        artist: track.artist.isNotEmpty ? track.artist : 'Audifly',
+        duration: track.durationSeconds > 0
+            ? Duration(seconds: track.durationSeconds)
+            : null,
+        artUri: artUri,
       );
+
+      AudioSource? source;
+      // 1) Kullanıcı çevrimdışı indirdiyse doğrudan diskten çal
+      final localFile = await telegram.findCachedFile(track.trackId);
+      if (gen != _playGeneration) return;
+      if (localFile != null) {
+        cachedTrackIds.add(track.trackId);
+        source = AudioSource.file(localFile.path, tag: tag);
+      } else if (autoCacheOnPlay) {
+        // 2) Otomatik önbellek açıksa indirip çal
+        final downloaded = await telegram.resolveLocalAudioFile(botToken, track);
+        if (gen != _playGeneration) return;
+        if (downloaded != null) {
+          cachedTrackIds.add(track.trackId);
+          source = AudioSource.file(downloaded.path, tag: tag);
+        }
+      } else {
+        // 3) Varsayılan: telefona HİÇ indirmeden doğrudan Telegram'dan akıt (0 MB)
+        final streamUrl = await telegram.getFileUrl(botToken, track.fileId);
+        if (gen != _playGeneration) return;
+        if (streamUrl != null) {
+          source = AudioSource.uri(Uri.parse(streamUrl), tag: tag);
+        }
+      }
+
+      if (source == null) {
+        statusBanner = 'Şarkı Telegram\'dan açılamadı: ${track.title}';
+        isLoadingTrack = false;
+        notifyListeners();
+        return;
+      }
+
       await player.setAudioSource(source);
+      if (gen != _playGeneration) return;
       await _applySpeedModeToPlayer();
+      _fadeGen++;
+      await player.setVolume(1.0);
+      if (_pendingResumeMs > 0) {
+        final seekMs = _pendingResumeMs;
+        _pendingResumeMs = 0;
+        await player.seek(Duration(milliseconds: seekMs));
+      }
       await player.play();
-      _prefetchNext();
+      _recordRecent(track);
+      if (autoCacheOnPlay) _prefetchNext();
     } catch (e) {
-      statusBanner = 'Oynatma hatası: $e';
+      if (gen == _playGeneration) {
+        statusBanner =
+            'Oynatma hatası: ${TelegramService.redact(e.toString(), botToken)}';
+      }
     } finally {
-      isLoadingTrack = false;
-      notifyListeners();
+      if (gen == _playGeneration) {
+        isLoadingTrack = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -320,15 +1013,46 @@ class AudioController extends ChangeNotifier {
   }
 
   Future<void> togglePlayPause() async {
+    if (isLoadingTrack) return;
     if (player.playing) {
+      final fgen = ++_fadeGen;
+      await _fadeVolume(1.0, 0.0, const Duration(milliseconds: 150), fgen);
+      if (fgen != _fadeGen) return;
       await player.pause();
+      await player.setVolume(1.0);
+      _flushListenDelta();
+      _persistSessionState();
     } else if (currentTrack != null) {
+      if (player.audioSource == null) {
+        await _playTrack(currentTrack!);
+        return;
+      }
+      final fgen = ++_fadeGen;
+      await player.setVolume(0.0);
       await player.play();
+      await _fadeVolume(0.0, 1.0, const Duration(milliseconds: 180), fgen);
     }
     notifyListeners();
   }
 
+  Future<void> _fadeVolume(
+      double from, double to, Duration duration, int gen) async {
+    const steps = 6;
+    final stepMs = duration.inMilliseconds ~/ steps;
+    for (int i = 1; i <= steps; i++) {
+      if (gen != _fadeGen) return;
+      final v = from + (to - from) * (i / steps);
+      try {
+        await player.setVolume(v.clamp(0.0, 1.0));
+      } catch (_) {
+        return;
+      }
+      await Future<void>.delayed(Duration(milliseconds: stepMs));
+    }
+  }
+
   Future<void> playNext() async {
+    _pendingResumeMs = 0;
     if (upNextQueue.isNotEmpty) {
       final next = upNextQueue.removeAt(0);
       _currentTrackOverride = next;
@@ -354,6 +1078,7 @@ class AudioController extends ChangeNotifier {
   }
 
   Future<void> playPrevious() async {
+    _pendingResumeMs = 0;
     if (_queue.isEmpty && _currentTrackOverride == null) return;
     if (player.position.inSeconds > 3) {
       await player.seek(Duration.zero);
@@ -438,6 +1163,11 @@ class AudioController extends ChangeNotifier {
   }
 
   Future<void> _handleTrackCompleted() async {
+    if (currentRadio != null) {
+      statusBanner = '📻 Radyo yayını kesildi: ${currentRadio!.name}';
+      notifyListeners();
+      return;
+    }
     if (sleepAfterCurrentTrack) {
       sleepAfterCurrentTrack = false;
       await player.pause();
@@ -514,13 +1244,357 @@ class AudioController extends ChangeNotifier {
     return res;
   }
 
+  // --- Firebase Bulut Senkronizasyonu (PC ↔ Mobil) ---
+  bool get isFirebaseSignedIn => firebase.isSignedIn;
+  String get firebaseEmail => firebase.email;
+
+  Future<FirebaseAuthResult> firebaseSignInWithGoogle() async {
+    final res = await firebase.signInWithGoogle(
+      launchUrl: (url) async {
+        try {
+          final ok = await _shareChannel.invokeMethod<bool>('openUrl', url);
+          return ok == true;
+        } catch (_) {
+          return false;
+        }
+      },
+    );
+    if (res.ok) {
+      await _persistFirebaseSession();
+      _startFirebasePolling();
+      await syncWithFirebase(silent: false);
+    }
+    notifyListeners();
+    return res;
+  }
+
+  Future<FirebaseAuthResult> firebaseSignIn(String email, String password) async {
+    final res = await firebase.signIn(email, password);
+    if (res.ok) {
+      await _persistFirebaseSession();
+      _startFirebasePolling();
+      await syncWithFirebase(silent: false);
+    }
+    notifyListeners();
+    return res;
+  }
+
+  Future<FirebaseAuthResult> firebaseSignUp(String email, String password) async {
+    final res = await firebase.signUp(email, password);
+    if (res.ok) {
+      await _persistFirebaseSession();
+      _startFirebasePolling();
+      await syncWithFirebase(silent: false);
+    }
+    notifyListeners();
+    return res;
+  }
+
+  Future<void> firebaseSignOut() async {
+    _fbPushTimer?.cancel();
+    _fbPollTimer?.cancel();
+    firebase.signOut();
+    firebaseUsername = '';
+    remotePlayback = null;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_kFbEmail);
+    await prefs.remove(_kFbUid);
+    await prefs.remove(_kFbUsername);
+    try {
+      await _secureStorage.delete(key: _kFbRefreshToken);
+    } catch (_) {}
+    statusBanner = '🔥 Firebase oturumu kapatıldı.';
+    notifyListeners();
+  }
+
+  Future<bool> setFirebaseUsername(String username) async {
+    final clean = username.trim();
+    if (!RegExp(r'^[A-Za-z0-9._-]{3,32}$').hasMatch(clean)) return false;
+    final ok = await firebase.pushProfileUsername(clean);
+    if (ok) {
+      firebaseUsername = clean;
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_kFbUsername, clean);
+      notifyListeners();
+    }
+    return ok;
+  }
+
+  Future<bool> updateProfile({
+    required String displayName,
+    required String bio,
+    required String avatarEmoji,
+    required String avatarColor,
+  }) async {
+    profileDisplayName = displayName.trim();
+    profileBio = bio.trim();
+    profileAvatarEmoji = avatarEmoji.trim().isEmpty ? '🎧' : avatarEmoji.trim();
+    profileAvatarColor = avatarColor.trim().isEmpty ? '#FF7A3D' : avatarColor.trim();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kFbDisplayName, profileDisplayName);
+    await prefs.setString(_kFbBio, profileBio);
+    await prefs.setString(_kFbAvatarEmoji, profileAvatarEmoji);
+    await prefs.setString(_kFbAvatarColor, profileAvatarColor);
+    notifyListeners();
+    if (firebase.isSignedIn && firebaseUsername.isNotEmpty) {
+      return firebase.pushProfile(
+        username: firebaseUsername,
+        displayName: profileDisplayName,
+        bio: profileBio,
+        avatarEmoji: profileAvatarEmoji,
+        avatarColor: profileAvatarColor,
+      );
+    }
+    return true;
+  }
+
+  Future<void> refreshProfileFromCloud() async {
+    if (!firebase.isSignedIn) return;
+    final p = await firebase.pullProfile();
+    if (p == null) return;
+    firebaseUsername = p.username;
+    if (p.displayName.isNotEmpty) profileDisplayName = p.displayName;
+    if (p.bio.isNotEmpty) profileBio = p.bio;
+    profileAvatarEmoji = p.avatarEmoji;
+    profileAvatarColor = p.avatarColor;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kFbUsername, firebaseUsername);
+    await prefs.setString(_kFbDisplayName, profileDisplayName);
+    await prefs.setString(_kFbBio, profileBio);
+    await prefs.setString(_kFbAvatarEmoji, profileAvatarEmoji);
+    await prefs.setString(_kFbAvatarColor, profileAvatarColor);
+    notifyListeners();
+  }
+
+  Future<void> _persistFirebaseSession() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kFbEmail, firebase.email);
+    await prefs.setString(_kFbUid, firebase.uid);
+    await refreshProfileFromCloud();
+    try {
+      await _secureStorage.write(
+        key: _kFbRefreshToken,
+        value: firebase.refreshToken,
+      );
+    } catch (_) {}
+  }
+
+  void _startFirebasePolling() {
+    _fbPollTimer?.cancel();
+    _fbPollTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (firebase.isSignedIn) {
+        unawaited(_pollFirebaseBackground());
+      }
+    });
+  }
+
+  void _scheduleFirebasePush() {
+    _lastLocalLibraryEditMs = DateTime.now().millisecondsSinceEpoch;
+    if (!firebase.isSignedIn) return;
+    _fbPushTimer?.cancel();
+    _fbPushTimer = Timer(const Duration(seconds: 4), () {
+      if (firebase.isSignedIn) {
+        unawaited(firebase.pushLibrary(
+          playlists: customPlaylists,
+          likedIds: likedTrackIds,
+          recentIds: recentTrackIds,
+          playCounts: playCounts,
+        ));
+      }
+    });
+  }
+
+  Future<void> _pollFirebaseBackground() async {
+    if (!firebase.isSignedIn) return;
+    try {
+      final remotePb = await firebase.pullPlayback();
+      if (remotePb != null && remotePb.device == 'pc') {
+        final ageMs = DateTime.now().millisecondsSinceEpoch - remotePb.updatedAt;
+        remotePlayback = (remotePb.playing && ageMs < 90 * 1000) ? remotePb : null;
+      } else {
+        remotePlayback = null;
+      }
+
+      final cur = currentTrack;
+      if (cur != null && currentRadio == null && player.playing) {
+        await firebase.pushPlayback(
+          title: cur.title,
+          artist: cur.artist,
+          trackKey: cur.trackId,
+          playing: true,
+          positionMs: player.position.inMilliseconds,
+          durationMs: (player.duration ?? Duration.zero).inMilliseconds,
+        );
+      }
+
+      final remoteLib = await firebase.pullLibrary();
+      if (remoteLib != null && remoteLib.updatedBy == 'pc') {
+        await _mergeRemoteLibrary(remoteLib);
+      }
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<bool> syncWithFirebase({bool silent = false}) async {
+    if (!firebase.isSignedIn || isFirebaseSyncing) return false;
+    isFirebaseSyncing = true;
+    if (!silent) {
+      statusBanner = '🔥 Firebase ile senkronize ediliyor…';
+      notifyListeners();
+    }
+    try {
+      final remoteLib = await firebase.pullLibrary();
+      if (remoteLib != null) {
+        await _mergeRemoteLibrary(remoteLib);
+      }
+      final ok = await firebase.pushLibrary(
+        playlists: customPlaylists,
+        likedIds: likedTrackIds,
+        recentIds: recentTrackIds,
+        playCounts: playCounts,
+      );
+      final remotePb = await firebase.pullPlayback();
+      if (remotePb != null && remotePb.device == 'pc') {
+        final ageMs = DateTime.now().millisecondsSinceEpoch - remotePb.updatedAt;
+        remotePlayback = (remotePb.playing && ageMs < 90 * 1000) ? remotePb : null;
+      }
+      if (!silent) {
+        statusBanner = ok
+            ? '🔥 Firebase senkronizasyonu tamamlandı!'
+            : '🔴 Firebase senkronizasyonu başarısız.';
+      }
+      return ok;
+    } finally {
+      isFirebaseSyncing = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _mergeRemoteLibrary(RemoteLibraryState remote) async {
+    bool changed = false;
+    final remoteIsNewer = remote.updatedAt > _lastLocalLibraryEditMs;
+    if (remoteIsNewer && remote.updatedBy == 'pc') {
+      final remoteSet = remote.likedIds.toSet();
+      if (remoteSet.length != likedTrackIds.length ||
+          !likedTrackIds.containsAll(remoteSet)) {
+        likedTrackIds
+          ..clear()
+          ..addAll(remoteSet);
+        changed = true;
+      }
+    } else {
+      for (final id in remote.likedIds) {
+        if (likedTrackIds.add(id)) changed = true;
+      }
+    }
+    for (final entry in remote.playCounts.entries) {
+      final cur = playCounts[entry.key] ?? 0;
+      if (entry.value > cur) {
+        playCounts[entry.key] = entry.value;
+        changed = true;
+      }
+    }
+    for (final id in remote.recentIds.reversed) {
+      if (!recentTrackIds.contains(id)) {
+        recentTrackIds.insert(0, id);
+        changed = true;
+      }
+    }
+    if (recentTrackIds.length > 50) {
+      recentTrackIds.removeRange(50, recentTrackIds.length);
+    }
+    for (final entry in remote.playlists.entries) {
+      final existing = customPlaylists[entry.key];
+      if (existing == null) {
+        if (entry.value.isNotEmpty) {
+          customPlaylists[entry.key] = List<String>.from(entry.value);
+          changed = true;
+        }
+      } else {
+        for (final id in entry.value) {
+          if (!existing.contains(id)) {
+            existing.add(id);
+            changed = true;
+          }
+        }
+      }
+    }
+    if (changed) {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(_kLiked, likedTrackIds.toList());
+      await prefs.setStringList(_kRecent, recentTrackIds);
+      await prefs.setString(_kCustomPlaylists, jsonEncode(customPlaylists));
+      await prefs.setString(_kPlayCounts, jsonEncode(playCounts));
+    }
+  }
+
+  Future<void> continueFromRemotePlayback() async {
+    final pb = remotePlayback;
+    if (pb == null || pb.trackKey.isEmpty) return;
+    final all = allArchiveTracks;
+    final idx = all.indexWhere((t) => t.trackId == pb.trackKey);
+    if (idx < 0) {
+      statusBanner = 'Bu şarkı henüz Telegram arşivinde yok: ${pb.title}';
+      notifyListeners();
+      return;
+    }
+    await playFromPlaylist(all, idx);
+    if (pb.positionMs > 3000) {
+      await player.seek(Duration(milliseconds: pb.positionMs));
+    }
+  }
+
+  Future<bool> sendPcCommand(
+    String action, {
+    String? trackKey,
+    int? positionMs,
+    int? volume,
+    String? label,
+  }) async {
+    if (!firebase.isSignedIn) {
+      statusBanner = 'PC kumandası için Ayarlar\'dan Firebase\'e giriş yap.';
+      notifyListeners();
+      return false;
+    }
+    final ok = await firebase.sendCommand(
+      action: action,
+      target: 'pc',
+      trackKey: trackKey,
+      positionMs: positionMs,
+      volume: volume,
+    );
+    statusBanner = ok
+        ? '🖥️ PC\'ye gönderildi: ${label ?? action}'
+        : '🔴 PC komutu gönderilemedi.';
+    notifyListeners();
+    if (ok) {
+      Future.delayed(const Duration(seconds: 3), () {
+        if (firebase.isSignedIn) unawaited(_pollFirebaseBackground());
+      });
+    }
+    return ok;
+  }
+
+  Future<bool> playTrackOnPc(AudiflyTrack track) => sendPcCommand(
+        'play_track',
+        trackKey: track.trackId,
+        label: '${track.title} (PC\'de çal)',
+      );
+
   @override
   void dispose() {
+    _sessionSaveTimer?.cancel();
     _sleepTimer?.cancel();
+    _fbPushTimer?.cancel();
+    _fbPollTimer?.cancel();
     _stateSub?.cancel();
+    _playerErrorSub?.cancel();
     player.dispose();
     telegram.dispose();
     lyrics.dispose();
+    radio.dispose();
+    firebase.dispose();
+    youtubeSearch.dispose();
     super.dispose();
   }
 }

@@ -1,9 +1,20 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:just_audio/just_audio.dart';
 
 import '../models/track.dart';
 import '../services/audio_controller.dart';
 import '../services/lyrics_service.dart';
+import '../services/youtube_search_service.dart';
+import '../widgets/neon_visualizer.dart';
+import 'artist_screen.dart';
+import 'car_mode_screen.dart';
+import 'profile_screen.dart';
+import 'radio_tab.dart';
 import 'settings_screen.dart';
+import 'stats_screen.dart';
+
+enum _TrackSort { original, titleAsc, offlineFirst, sizeDesc }
 
 class HomeScreen extends StatefulWidget {
   final AudioController controller;
@@ -17,6 +28,8 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   final TextEditingController _searchCtrl = TextEditingController();
   String _query = '';
+  _TrackSort _sort = _TrackSort.original;
+  int _navIndex = 0; // 0: Kütüphane, 1: Sanatçılar, 2: İstatistikler
 
   @override
   void initState() {
@@ -39,6 +52,105 @@ class _HomeScreenState extends State<HomeScreen> {
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => SettingsScreen(controller: widget.controller),
+      ),
+    );
+  }
+
+  void _openCarMode() {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => CarModeScreen(controller: widget.controller),
+      ),
+    );
+  }
+
+  void _openArtist(String artist) {
+    if (artist.trim().isEmpty) return;
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => ArtistScreen(
+          controller: widget.controller,
+          artist: artist,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showCreatePlaylistDialog() async {
+    final nameCtrl = TextEditingController();
+    final created = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: widget.controller.theme.surface,
+        title: const Text('📂 Yeni Çalma Listesi'),
+        content: TextField(
+          controller: nameCtrl,
+          autofocus: true,
+          decoration: const InputDecoration(hintText: 'Örn: Gece, Spor, Araba'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('İptal'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Oluştur'),
+          ),
+        ],
+      ),
+    );
+    if (created == true && nameCtrl.text.trim().isNotEmpty) {
+      await widget.controller.createCustomPlaylist(nameCtrl.text.trim());
+    }
+    nameCtrl.dispose();
+  }
+
+  Future<void> _showAddToCustomPlaylistSheet(AudiflyTrack track) async {
+    final names = widget.controller.customPlaylists.keys.toList();
+    if (names.isEmpty) {
+      await _showCreatePlaylistDialog();
+      final updated = widget.controller.customPlaylists.keys.toList();
+      if (updated.isNotEmpty) {
+        await widget.controller.addTrackToCustomPlaylist(updated.last, track);
+      }
+      return;
+    }
+    if (!mounted) return;
+    await showModalBottomSheet(
+      context: context,
+      backgroundColor: widget.controller.theme.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Padding(
+              padding: EdgeInsets.all(16),
+              child: Text('📂 Hangi listeye eklensin?',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+            ),
+            for (final n in names)
+              ListTile(
+                leading: const Icon(Icons.folder_outlined),
+                title: Text(n),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  widget.controller.addTrackToCustomPlaylist(n, track);
+                },
+              ),
+            ListTile(
+              leading: const Icon(Icons.add),
+              title: const Text('＋ Yeni Liste Oluştur'),
+              onTap: () async {
+                Navigator.pop(ctx);
+                await _showCreatePlaylistDialog();
+              },
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -87,6 +199,18 @@ class _HomeScreenState extends State<HomeScreen> {
     linkCtrl.dispose();
   }
 
+  void _openYouTubeSearchSheet() {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF0D0D18),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (_) => _YouTubeSearchSheet(controller: widget.controller),
+    );
+  }
+
   void _openNowPlayingSheet() {
     showModalBottomSheet(
       context: context,
@@ -96,6 +220,42 @@ class _HomeScreenState extends State<HomeScreen> {
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
       builder: (_) => _NowPlayingSheet(controller: widget.controller),
+    );
+  }
+
+  void _showTrackInfoDialog(AudiflyTrack track) {
+    final ctrl = widget.controller;
+    final plays = ctrl.playCounts[track.trackId] ?? 0;
+    final isOffline = ctrl.cachedTrackIds.contains(track.trackId);
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: ctrl.theme.surface,
+        title: const Text('ℹ️ Şarkı Bilgileri'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Başlık: ${track.title}',
+                style: const TextStyle(fontWeight: FontWeight.bold)),
+            if (track.artist.isNotEmpty) Text('Sanatçı: ${track.artist}'),
+            const SizedBox(height: 6),
+            Text('Boyut: ${formatBytes(track.sizeBytes)}'),
+            Text('Süre: ${formatDuration(Duration(seconds: track.durationSeconds))}'),
+            Text('Çalma sayısı: $plays kez'),
+            Text('Durum: ${isOffline ? "✅ Telefonda çevrimdışı hazır" : "✈️ Telegram bulutunda"}'),
+            const SizedBox(height: 6),
+            Text('ID: ${track.trackId}',
+                style: const TextStyle(color: Colors.white54, fontSize: 12)),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Kapat'),
+          ),
+        ],
+      ),
     );
   }
 
@@ -125,6 +285,14 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             const Divider(height: 1, color: Colors.white12),
             ListTile(
+              leading: const Icon(Icons.radio),
+              title: const Text('📻 Şarkı Radyosu Başlat'),
+              onTap: () {
+                Navigator.pop(ctx);
+                ctrl.startSongRadio(track);
+              },
+            ),
+            ListTile(
               leading: const Icon(Icons.playlist_play),
               title: const Text('⏭ Sırada Çal'),
               onTap: () {
@@ -132,6 +300,19 @@ class _HomeScreenState extends State<HomeScreen> {
                 ctrl.playNextTrack(track);
               },
             ),
+            if (ctrl.isFirebaseSignedIn)
+              ListTile(
+                leading: Icon(Icons.computer, color: ctrl.theme.accentLight),
+                title: const Text('🖥️ PC\'de Çal'),
+                subtitle: const Text(
+                  'Firebase üzerinden doğrudan PC hoparlöründe başlatır',
+                  style: TextStyle(color: Colors.white54, fontSize: 11.5),
+                ),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  ctrl.playTrackOnPc(track);
+                },
+              ),
             ListTile(
               leading: const Icon(Icons.queue_music),
               title: const Text('➕ Kuyruğa Ekle'),
@@ -140,6 +321,35 @@ class _HomeScreenState extends State<HomeScreen> {
                 ctrl.addToQueue(track);
               },
             ),
+            if (track.artist.trim().isNotEmpty)
+              ListTile(
+                leading: const Icon(Icons.person_outline),
+                title: Text('👤 ${track.artist}'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _openArtist(track.artist);
+                },
+              ),
+            ListTile(
+              leading: const Icon(Icons.playlist_add),
+              title: const Text('📂 Listeye Ekle…'),
+              onTap: () {
+                Navigator.pop(ctx);
+                _showAddToCustomPlaylistSheet(track);
+              },
+            ),
+            if (ctrl.activePlaylist?.name.startsWith('📂 ') ?? false)
+              ListTile(
+                leading: const Icon(Icons.remove_circle_outline,
+                    color: Colors.redAccent),
+                title: const Text('✖ Bu Listeden Çıkar',
+                    style: TextStyle(color: Colors.redAccent)),
+                onTap: () {
+                  final rawPl = ctrl.activePlaylist!.name.substring(3);
+                  Navigator.pop(ctx);
+                  ctrl.removeTrackFromCustomPlaylist(rawPl, track);
+                },
+              ),
             ListTile(
               leading: Icon(
                 liked ? Icons.favorite : Icons.favorite_border,
@@ -159,7 +369,25 @@ class _HomeScreenState extends State<HomeScreen> {
                   Navigator.pop(ctx);
                   ctrl.downloadSingleOffline(track);
                 },
+              )
+            else
+              ListTile(
+                leading: const Icon(Icons.delete_outline,
+                    color: Colors.orangeAccent),
+                title: const Text('🗑️ Telefondan Sil (Bulutta Kalır)'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  ctrl.deleteSingleOfflineCache(track);
+                },
               ),
+            ListTile(
+              leading: const Icon(Icons.info_outline),
+              title: const Text('ℹ️ Şarkı Bilgileri'),
+              onTap: () {
+                Navigator.pop(ctx);
+                _showTrackInfoDialog(track);
+              },
+            ),
           ],
         ),
       ),
@@ -171,24 +399,60 @@ class _HomeScreenState extends State<HomeScreen> {
     final ctrl = widget.controller;
     final activePl = ctrl.activePlaylist;
     final allTracks = activePl?.tracks ?? const <AudiflyTrack>[];
-    final filtered = _query.isEmpty
-        ? allTracks
-        : allTracks
-            .where((t) =>
-                t.title.toLowerCase().contains(_query) ||
-                t.artist.toLowerCase().contains(_query))
-            .toList();
+    final filtered = (_query.isEmpty
+            ? List<AudiflyTrack>.from(allTracks)
+            : allTracks
+                .where((t) =>
+                    t.title.toLowerCase().contains(_query) ||
+                    t.artist.toLowerCase().contains(_query))
+                .toList())
+      ..sort((a, b) => switch (_sort) {
+            _TrackSort.original => 0,
+            _TrackSort.titleAsc =>
+              a.title.toLowerCase().compareTo(b.title.toLowerCase()),
+            _TrackSort.offlineFirst => (ctrl.cachedTrackIds.contains(b.trackId)
+                    ? 1
+                    : 0)
+                .compareTo(ctrl.cachedTrackIds.contains(a.trackId) ? 1 : 0),
+            _TrackSort.sizeDesc => b.sizeBytes.compareTo(a.sizeBytes),
+          });
 
     return Scaffold(
       appBar: AppBar(
-        title: const Row(
+        title: Row(
           children: [
-            Icon(Icons.graphic_eq, color: Color(0xFF8B5CF6)),
-            SizedBox(width: 8),
-            Text('Audifly', style: TextStyle(fontWeight: FontWeight.w800)),
+            GestureDetector(
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => ProfileScreen(controller: ctrl),
+                ),
+              ),
+              child: CircleAvatar(
+                radius: 15,
+                backgroundColor: parseHexColor(ctrl.profileAvatarColor),
+                child: Text(
+                  ctrl.profileAvatarEmoji,
+                  style: const TextStyle(fontSize: 15),
+                ),
+              ),
+            ),
+            const SizedBox(width: 10),
+            const Text('Audifly', style: TextStyle(fontWeight: FontWeight.w800)),
           ],
         ),
         actions: [
+          IconButton(
+            tooltip: 'Araba Modu',
+            icon: const Icon(Icons.directions_car_outlined),
+            onPressed: _openCarMode,
+          ),
+          if (ctrl.isConfigured)
+            IconButton(
+              tooltip: 'YouTube\'da Şarkı Ara',
+              icon: const Icon(Icons.travel_explore),
+              onPressed: _openYouTubeSearchSheet,
+            ),
           if (ctrl.isConfigured)
             IconButton(
               tooltip: 'Gruba YouTube Linki Gönder',
@@ -227,8 +491,14 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
       body: Column(
         children: [
-          if (!ctrl.isConfigured)
-            _buildSetupBanner()
+          Expanded(
+            child: IndexedStack(
+              index: _navIndex,
+              children: [
+                Column(
+                  children: [
+                    if (!ctrl.isConfigured)
+                      _buildSetupBanner()
           else ...[
             if (ctrl.playlists.isNotEmpty)
               SizedBox(
@@ -236,48 +506,186 @@ class _HomeScreenState extends State<HomeScreen> {
                 child: ListView.separated(
                   padding: const EdgeInsets.symmetric(horizontal: 14),
                   scrollDirection: Axis.horizontal,
-                  itemCount: ctrl.playlists.length,
+                  itemCount: ctrl.playlists.length + 1,
                   separatorBuilder: (_, _) => const SizedBox(width: 8),
                   itemBuilder: (_, i) {
+                    if (i == ctrl.playlists.length) {
+                      return ActionChip(
+                        avatar: const Icon(Icons.add, size: 16),
+                        label: const Text('Yeni Liste'),
+                        backgroundColor: ctrl.theme.surface,
+                        onPressed: _showCreatePlaylistDialog,
+                      );
+                    }
                     final pl = ctrl.playlists[i];
                     final selected = i == ctrl.activePlaylistIndex;
-                    return ChoiceChip(
-                      label: Text('${pl.name} (${pl.tracks.length})'),
-                      selected: selected,
-                      selectedColor: const Color(0xFF6D5EF0),
-                      backgroundColor: const Color(0xFF161622),
-                      onSelected: (_) => ctrl.selectPlaylist(i),
+                    return GestureDetector(
+                      onLongPress: pl.name.startsWith('📂 ')
+                          ? () => _openCustomPlaylistActions(pl.name.substring(3))
+                          : null,
+                      child: ChoiceChip(
+                        label: Text('${pl.name} (${pl.tracks.length})'),
+                        selected: selected,
+                        selectedColor: ctrl.theme.accent,
+                        backgroundColor: ctrl.theme.surface,
+                        onSelected: (_) => ctrl.selectPlaylist(i),
+                      ),
                     );
                   },
                 ),
               ),
             Padding(
-              padding: const EdgeInsets.fromLTRB(14, 8, 14, 6),
-              child: TextField(
-                controller: _searchCtrl,
-                onChanged: (v) => setState(() => _query = v.trim().toLowerCase()),
-                decoration: InputDecoration(
-                  hintText: 'Şarkı veya sanatçı ara…',
-                  prefixIcon: const Icon(Icons.search, size: 20),
-                  suffixIcon: _query.isNotEmpty
-                      ? IconButton(
-                          icon: const Icon(Icons.close, size: 18),
-                          onPressed: () {
-                            _searchCtrl.clear();
-                            setState(() => _query = '');
-                          },
-                        )
-                      : null,
-                  isDense: true,
-                  filled: true,
-                  fillColor: const Color(0xFF161622),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    borderSide: BorderSide.none,
+              padding: const EdgeInsets.fromLTRB(14, 8, 10, 6),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _searchCtrl,
+                      onChanged: (v) =>
+                          setState(() => _query = v.trim().toLowerCase()),
+                      decoration: InputDecoration(
+                        hintText: 'Şarkı veya sanatçı ara…',
+                        prefixIcon: const Icon(Icons.search, size: 20),
+                        suffixIcon: _query.isNotEmpty
+                            ? IconButton(
+                                icon: const Icon(Icons.close, size: 18),
+                                onPressed: () {
+                                  _searchCtrl.clear();
+                                  setState(() => _query = '');
+                                },
+                              )
+                            : null,
+                        isDense: true,
+                        filled: true,
+                        fillColor: const Color(0xFF161622),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          borderSide: BorderSide.none,
+                        ),
+                      ),
+                    ),
+                  ),
+                  PopupMenuButton<_TrackSort>(
+                    tooltip: 'Sırala',
+                    icon: Icon(
+                      Icons.sort,
+                      color: _sort == _TrackSort.original
+                          ? Colors.white70
+                          : ctrl.theme.accentLight,
+                    ),
+                    onSelected: (s) => setState(() => _sort = s),
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(
+                          value: _TrackSort.original, child: Text('Varsayılan')),
+                      PopupMenuItem(
+                          value: _TrackSort.titleAsc, child: Text('A → Z')),
+                      PopupMenuItem(
+                          value: _TrackSort.offlineFirst,
+                          child: Text('Önce Çevrimdışı')),
+                      PopupMenuItem(
+                          value: _TrackSort.sizeDesc,
+                          child: Text('Boyut (Büyükten Küçüğe)')),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            if (ctrl.remotePlayback != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: ctrl.theme.accent.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: ctrl.theme.accent.withValues(alpha: 0.35),
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(Icons.computer,
+                              size: 16, color: ctrl.theme.accentLight),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              'PC\'de çalıyor: ${ctrl.remotePlayback!.title}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  fontSize: 12.5, fontWeight: FontWeight.w600),
+                            ),
+                          ),
+                          TextButton(
+                            style: TextButton.styleFrom(
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 8),
+                              minimumSize: const Size(0, 28),
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            onPressed: () => ctrl.continueFromRemotePlayback(),
+                            child: Text(
+                              'Telefona Al 📲',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.bold,
+                                color: ctrl.theme.accentLight,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              ctrl.remotePlayback!.artist.isNotEmpty
+                                  ? ctrl.remotePlayback!.artist
+                                  : 'Audifly PC',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  color: Colors.white60, fontSize: 11.5),
+                            ),
+                          ),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            iconSize: 20,
+                            tooltip: 'PC Önceki',
+                            icon: const Icon(Icons.skip_previous_rounded),
+                            onPressed: () => ctrl.sendPcCommand('prev',
+                                label: 'Önceki şarkı'),
+                          ),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            iconSize: 22,
+                            tooltip: 'PC Oynat / Duraklat',
+                            icon: Icon(ctrl.remotePlayback!.playing
+                                ? Icons.pause_circle_filled_rounded
+                                : Icons.play_circle_filled_rounded),
+                            color: ctrl.theme.accentLight,
+                            onPressed: () => ctrl.sendPcCommand('toggle',
+                                label: 'Oynat / Duraklat'),
+                          ),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            iconSize: 20,
+                            tooltip: 'PC Sonraki',
+                            icon: const Icon(Icons.skip_next_rounded),
+                            onPressed: () => ctrl.sendPcCommand('next',
+                                label: 'Sonraki şarkı'),
+                          ),
+                        ],
+                      ),
+                    ],
                   ),
                 ),
               ),
-            ),
             if (filtered.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.fromLTRB(14, 2, 14, 6),
@@ -366,72 +774,89 @@ class _HomeScreenState extends State<HomeScreen> {
                       style: const TextStyle(color: Colors.white54),
                     ),
                   )
-                : ListView.builder(
-                    itemCount: filtered.length,
-                    itemBuilder: (_, idx) {
-                      final track = filtered[idx];
-                      final isCurrent =
-                          ctrl.currentTrack?.trackId == track.trackId;
-                      final isOffline =
-                          ctrl.cachedTrackIds.contains(track.trackId);
-                      final liked = ctrl.isLiked(track.trackId);
-                      return ListTile(
-                        contentPadding:
-                            const EdgeInsets.only(left: 14, right: 4),
-                        leading: _TrackThumb(
-                          url: track.thumbnailUrl,
-                          isCurrent: isCurrent,
-                        ),
-                        title: Text(
-                          track.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontWeight:
-                                isCurrent ? FontWeight.bold : FontWeight.w500,
-                            color: isCurrent
-                                ? const Color(0xFFA78BFA)
-                                : Colors.white,
-                          ),
-                        ),
-                        subtitle: Text(
-                          track.artist.isNotEmpty
-                              ? track.artist
-                              : formatBytes(track.sizeBytes),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                              color: Colors.white54, fontSize: 12),
-                        ),
-                        trailing: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (liked)
-                              const Padding(
-                                padding: EdgeInsets.only(right: 6),
-                                child: Icon(Icons.favorite,
-                                    size: 15, color: Color(0xFFFF6B8A)),
-                              ),
-                            Icon(
-                              isOffline
-                                  ? Icons.check_circle
-                                  : Icons.cloud_done_outlined,
-                              size: 15,
-                              color: isOffline
-                                  ? const Color(0xFF34D399)
-                                  : const Color(0xFF38BDF8),
-                            ),
-                            IconButton(
-                              icon: const Icon(Icons.more_vert,
-                                  size: 20, color: Colors.white54),
-                              onPressed: () => _openTrackMenu(track),
-                            ),
-                          ],
-                        ),
-                        onTap: () => ctrl.playFromPlaylist(filtered, idx),
-                      );
+                : RefreshIndicator(
+                    color: ctrl.theme.accent,
+                    onRefresh: () async {
+                      if (ctrl.isConfigured) {
+                        await ctrl.syncFromTelegram();
+                      }
                     },
+                    child: ListView.builder(
+                      physics: const AlwaysScrollableScrollPhysics(),
+                      itemCount: filtered.length,
+                      itemBuilder: (_, idx) {
+                        final track = filtered[idx];
+                        final isCurrent =
+                            ctrl.currentTrack?.trackId == track.trackId;
+                        final isOffline =
+                            ctrl.cachedTrackIds.contains(track.trackId);
+                        final liked = ctrl.isLiked(track.trackId);
+                        return ListTile(
+                          contentPadding:
+                              const EdgeInsets.only(left: 14, right: 4),
+                          leading: _TrackThumb(
+                            url: track.thumbnailUrl,
+                            isCurrent: isCurrent,
+                          ),
+                          title: Text(
+                            track.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontWeight:
+                                  isCurrent ? FontWeight.bold : FontWeight.w500,
+                              color: isCurrent
+                                  ? const Color(0xFFA78BFA)
+                                  : Colors.white,
+                            ),
+                          ),
+                          subtitle: Text(
+                            track.artist.isNotEmpty
+                                ? track.artist
+                                : formatBytes(track.sizeBytes),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                color: Colors.white54, fontSize: 12),
+                          ),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (liked)
+                                const Padding(
+                                  padding: EdgeInsets.only(right: 6),
+                                  child: Icon(Icons.favorite,
+                                      size: 15, color: Color(0xFFFF6B8A)),
+                                ),
+                              Icon(
+                                isOffline
+                                    ? Icons.check_circle
+                                    : Icons.cloud_done_outlined,
+                                size: 15,
+                                color: isOffline
+                                    ? const Color(0xFF34D399)
+                                    : const Color(0xFF38BDF8),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.more_vert,
+                                    size: 20, color: Colors.white54),
+                                onPressed: () => _openTrackMenu(track),
+                              ),
+                            ],
+                          ),
+                          onTap: () => ctrl.playFromPlaylist(filtered, idx),
+                        );
+                      },
+                    ),
                   ),
+          ),
+                ],
+              ),
+              _buildArtistsTab(ctrl),
+              RadioTab(controller: ctrl),
+              StatsScreen(controller: ctrl, embedded: true),
+              ],
+            ),
           ),
           if (ctrl.currentTrack != null)
             _MiniPlayerBar(
@@ -439,6 +864,136 @@ class _HomeScreenState extends State<HomeScreen> {
               onTap: _openNowPlayingSheet,
             ),
         ],
+      ),
+      bottomNavigationBar: NavigationBar(
+        height: 64,
+        backgroundColor: ctrl.theme.bg,
+        indicatorColor: ctrl.theme.accent.withValues(alpha: 0.25),
+        selectedIndex: _navIndex,
+        onDestinationSelected: (i) => setState(() => _navIndex = i),
+        destinations: const [
+          NavigationDestination(
+            icon: Icon(Icons.library_music_outlined),
+            selectedIcon: Icon(Icons.library_music),
+            label: 'Kütüphane',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.people_outline),
+            selectedIcon: Icon(Icons.people),
+            label: 'Sanatçılar',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.radio_outlined),
+            selectedIcon: Icon(Icons.radio),
+            label: 'Radyo',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.bar_chart_outlined),
+            selectedIcon: Icon(Icons.bar_chart),
+            label: 'İstatistikler',
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildArtistsTab(AudioController ctrl) {
+    final artists = ctrl.allArtistsSummary;
+    if (artists.isEmpty) {
+      return const Center(
+        child: Text(
+          'Henüz sanatçı bilgisi yok.\nPC\'den listelerini yedekleyip senkronize edince burada görünür.',
+          textAlign: TextAlign.center,
+          style: TextStyle(color: Colors.white54),
+        ),
+      );
+    }
+    return ListView.builder(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      itemCount: artists.length,
+      itemBuilder: (_, i) {
+        final item = artists[i];
+        return ListTile(
+          leading: CircleAvatar(
+            backgroundColor: ctrl.theme.surface,
+            backgroundImage:
+                (item.thumb != null && item.thumb!.startsWith('http'))
+                    ? NetworkImage(item.thumb!)
+                    : null,
+            child: (item.thumb == null || !item.thumb!.startsWith('http'))
+                ? Icon(Icons.person, color: ctrl.theme.accentLight)
+                : null,
+          ),
+          title: Text(item.artist,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontWeight: FontWeight.w600)),
+          subtitle: Text('${item.count} şarkı',
+              style: const TextStyle(color: Colors.white54, fontSize: 12)),
+          trailing: const Icon(Icons.chevron_right, color: Colors.white38),
+          onTap: () => _openArtist(item.artist),
+        );
+      },
+    );
+  }
+
+  Future<void> _openCustomPlaylistActions(String rawName) async {
+    final ctrl = widget.controller;
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: ctrl.theme.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Text('📂 $rawName',
+                  style: const TextStyle(
+                      fontSize: 16, fontWeight: FontWeight.bold)),
+            ),
+            ListTile(
+              leading: const Icon(Icons.edit_outlined),
+              title: const Text('✏ Yeniden Adlandır'),
+              onTap: () async {
+                Navigator.pop(ctx);
+                final editCtrl = TextEditingController(text: rawName);
+                final ok = await showDialog<bool>(
+                  context: context,
+                  builder: (dCtx) => AlertDialog(
+                    backgroundColor: ctrl.theme.surface,
+                    title: const Text('Listeyi Yeniden Adlandır'),
+                    content: TextField(controller: editCtrl, autofocus: true),
+                    actions: [
+                      TextButton(
+                          onPressed: () => Navigator.pop(dCtx, false),
+                          child: const Text('İptal')),
+                      FilledButton(
+                          onPressed: () => Navigator.pop(dCtx, true),
+                          child: const Text('Kaydet')),
+                    ],
+                  ),
+                );
+                if (ok == true && editCtrl.text.trim().isNotEmpty) {
+                  await ctrl.renameCustomPlaylist(rawName, editCtrl.text.trim());
+                }
+                editCtrl.dispose();
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.delete_outline, color: Colors.redAccent),
+              title: const Text('🗑 Listeyi Sil',
+                  style: TextStyle(color: Colors.redAccent)),
+              onTap: () async {
+                Navigator.pop(ctx);
+                await ctrl.deleteCustomPlaylist(rawName);
+              },
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -516,8 +1071,18 @@ class _MiniPlayerBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final track = controller.currentTrack!;
+    final isRadio = controller.currentRadio != null;
     return GestureDetector(
       onTap: onTap,
+      onHorizontalDragEnd: (details) {
+        if (isRadio) return;
+        final v = details.primaryVelocity ?? 0;
+        if (v < -250) {
+          controller.playNext();
+        } else if (v > 250) {
+          controller.playPrevious();
+        }
+      },
       child: Container(
         decoration: const BoxDecoration(
           color: Color(0xFF161624),
@@ -528,24 +1093,31 @@ class _MiniPlayerBar extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              StreamBuilder<Duration>(
-                stream: controller.player.positionStream,
-                builder: (_, snap) {
-                  final pos = snap.data ?? Duration.zero;
-                  final dur = controller.player.duration ??
-                      Duration(seconds: track.durationSeconds);
-                  final progress = dur.inMilliseconds > 0
-                      ? (pos.inMilliseconds / dur.inMilliseconds)
-                          .clamp(0.0, 1.0)
-                      : 0.0;
-                  return LinearProgressIndicator(
-                    value: progress,
-                    minHeight: 2.5,
-                    backgroundColor: Colors.white10,
-                    color: const Color(0xFF8B5CF6),
-                  );
-                },
-              ),
+              if (isRadio)
+                Container(
+                  height: 2.5,
+                  width: double.infinity,
+                  color: Colors.redAccent,
+                )
+              else
+                StreamBuilder<Duration>(
+                  stream: controller.player.positionStream,
+                  builder: (_, snap) {
+                    final pos = snap.data ?? Duration.zero;
+                    final dur = controller.player.duration ??
+                        Duration(seconds: track.durationSeconds);
+                    final progress = dur.inMilliseconds > 0
+                        ? (pos.inMilliseconds / dur.inMilliseconds)
+                            .clamp(0.0, 1.0)
+                        : 0.0;
+                    return LinearProgressIndicator(
+                      value: progress,
+                      minHeight: 2.5,
+                      backgroundColor: Colors.white10,
+                      color: controller.theme.accent,
+                    );
+                  },
+                ),
               Padding(
                 padding:
                     const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
@@ -558,11 +1130,45 @@ class _MiniPlayerBar extends StatelessWidget {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Text(
-                            track.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontWeight: FontWeight.bold),
+                          Row(
+                            children: [
+                              if (isRadio) ...[
+                                Container(
+                                  margin: const EdgeInsets.only(right: 6),
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 5, vertical: 1),
+                                  decoration: BoxDecoration(
+                                    color: Colors.redAccent
+                                        .withValues(alpha: 0.2),
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                  child: const Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(Icons.circle,
+                                          size: 6, color: Colors.redAccent),
+                                      SizedBox(width: 3),
+                                      Text(
+                                        'CANLI',
+                                        style: TextStyle(
+                                            fontSize: 9,
+                                            fontWeight: FontWeight.bold,
+                                            color: Colors.redAccent),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                              Expanded(
+                                child: Text(
+                                  track.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                      fontWeight: FontWeight.bold),
+                                ),
+                              ),
+                            ],
                           ),
                           Text(
                             controller.isLoadingTrack
@@ -594,7 +1200,7 @@ class _MiniPlayerBar extends StatelessWidget {
                               ? Icons.pause_circle_filled
                               : Icons.play_circle_filled,
                           size: 36,
-                          color: const Color(0xFF8B5CF6),
+                          color: controller.theme.accent,
                         ),
                         onPressed: controller.togglePlayPause,
                       ),
@@ -724,11 +1330,47 @@ class _NowPlayingSheet extends StatelessWidget {
                           style: TextStyle(
                               fontSize: 16, fontWeight: FontWeight.bold)),
                       const Spacer(),
-                      if (controller.upNextQueue.isNotEmpty)
+                      if (controller.upNextQueue.isNotEmpty) ...[
+                        TextButton.icon(
+                          onPressed: () async {
+                            final nameCtrl = TextEditingController();
+                            final ok = await showDialog<bool>(
+                              context: ctx,
+                              builder: (dCtx) => AlertDialog(
+                                backgroundColor: controller.theme.surface,
+                                title: const Text('Kuyruğu Liste Yap'),
+                                content: TextField(
+                                  controller: nameCtrl,
+                                  autofocus: true,
+                                  decoration: const InputDecoration(
+                                      hintText: 'Liste adı…'),
+                                ),
+                                actions: [
+                                  TextButton(
+                                      onPressed: () =>
+                                          Navigator.pop(dCtx, false),
+                                      child: const Text('İptal')),
+                                  FilledButton(
+                                      onPressed: () =>
+                                          Navigator.pop(dCtx, true),
+                                      child: const Text('Kaydet')),
+                                ],
+                              ),
+                            );
+                            if (ok == true && nameCtrl.text.trim().isNotEmpty) {
+                              await controller
+                                  .saveQueueAsPlaylist(nameCtrl.text.trim());
+                            }
+                            nameCtrl.dispose();
+                          },
+                          icon: const Icon(Icons.save_outlined, size: 16),
+                          label: const Text('Liste Yap'),
+                        ),
                         TextButton(
                           onPressed: controller.clearQueue,
                           child: const Text('Temizle'),
                         ),
+                      ],
                     ],
                   ),
                 ),
@@ -742,19 +1384,29 @@ class _NowPlayingSheet extends StatelessWidget {
                             style: TextStyle(color: Colors.white54),
                           ),
                         )
-                      : ListView.builder(
+                      : ReorderableListView.builder(
                           itemCount: controller.upNextQueue.length,
+                          onReorderItem: controller.reorderQueue,
                           itemBuilder: (_, i) {
                             final t = controller.upNextQueue[i];
                             return ListTile(
+                              key: ObjectKey(t),
                               leading: _TrackThumb(
                                   url: t.thumbnailUrl, isCurrent: false),
                               title: Text(t.title,
                                   maxLines: 1, overflow: TextOverflow.ellipsis),
                               subtitle: Text(t.artist, maxLines: 1),
-                              trailing: IconButton(
-                                icon: const Icon(Icons.close, size: 18),
-                                onPressed: () => controller.removeFromQueue(i),
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  IconButton(
+                                    icon: const Icon(Icons.close, size: 18),
+                                    onPressed: () =>
+                                        controller.removeFromQueue(i),
+                                  ),
+                                  const Icon(Icons.drag_handle,
+                                      size: 20, color: Colors.white38),
+                                ],
                               ),
                               onTap: () {
                                 Navigator.pop(ctx);
@@ -784,6 +1436,18 @@ class _NowPlayingSheet extends StatelessWidget {
     );
   }
 
+  void _openEqualizerSheet(BuildContext context) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF161622),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (_) => _EqualizerSheet(controller: controller),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
@@ -791,24 +1455,30 @@ class _NowPlayingSheet extends StatelessWidget {
       builder: (context, _) {
         final track = controller.currentTrack;
         if (track == null) return const SizedBox.shrink();
-        final liked = controller.isLiked(track.trackId);
+        final radio = controller.currentRadio;
+        final isRadio = radio != null;
+        final liked = isRadio
+            ? controller.isFavoriteRadio(radio.id)
+            : controller.isLiked(track.trackId);
         final sleepRem = controller.sleepRemaining;
 
+        final t = controller.theme;
         return Container(
-          decoration: const BoxDecoration(
+          decoration: BoxDecoration(
             gradient: LinearGradient(
               begin: Alignment.topCenter,
               end: Alignment.bottomCenter,
-              colors: [Color(0xFF1F1940), Color(0xFF0A0A14)],
+              colors: [t.gradientTop, t.bg],
             ),
-            borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
           ),
           padding: const EdgeInsets.fromLTRB(24, 14, 24, 28),
           child: SafeArea(
             top: false,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
                 Container(
                   width: 42,
                   height: 4,
@@ -818,27 +1488,38 @@ class _NowPlayingSheet extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 22),
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(20),
-                  child: Container(
-                    width: 240,
-                    height: 240,
-                    color: const Color(0xFF1E1E30),
-                    child: (track.thumbnailUrl != null &&
-                            track.thumbnailUrl!.startsWith('http'))
-                        ? Image.network(
-                            track.thumbnailUrl!,
-                            fit: BoxFit.cover,
-                            errorBuilder: (_, _, _) => const Icon(
-                                Icons.music_note,
-                                size: 80,
-                                color: Colors.white38),
-                          )
-                        : const Icon(Icons.music_note,
-                            size: 80, color: Colors.white38),
+                AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 280),
+                  child: ClipRRect(
+                    key: ValueKey(track.trackId),
+                    borderRadius: BorderRadius.circular(20),
+                    child: Container(
+                      width: 240,
+                      height: 240,
+                      color: const Color(0xFF1E1E30),
+                      child: (track.thumbnailUrl != null &&
+                              track.thumbnailUrl!.startsWith('http'))
+                          ? Image.network(
+                              track.thumbnailUrl!,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, _, _) => const Icon(
+                                  Icons.music_note,
+                                  size: 80,
+                                  color: Colors.white38),
+                            )
+                          : const Icon(Icons.music_note,
+                              size: 80, color: Colors.white38),
+                    ),
                   ),
                 ),
-                const SizedBox(height: 20),
+                const SizedBox(height: 14),
+                NeonVisualizer(
+                  playing: controller.isPlaying,
+                  color1: t.accent,
+                  color2: t.accentLight,
+                  height: 34,
+                ),
+                const SizedBox(height: 12),
                 Row(
                   children: [
                     Expanded(
@@ -853,14 +1534,33 @@ class _NowPlayingSheet extends StatelessWidget {
                                 fontSize: 20, fontWeight: FontWeight.bold),
                           ),
                           const SizedBox(height: 3),
-                          Text(
-                            track.artist.isNotEmpty
-                                ? track.artist
-                                : 'Audifly Telegram Bulut',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                                color: Colors.white60, fontSize: 14),
+                          GestureDetector(
+                            onTap: track.artist.trim().isNotEmpty
+                                ? () {
+                                    Navigator.pop(context);
+                                    Navigator.of(context).push(
+                                      MaterialPageRoute(
+                                        builder: (_) => ArtistScreen(
+                                          controller: controller,
+                                          artist: track.artist,
+                                        ),
+                                      ),
+                                    );
+                                  }
+                                : null,
+                            child: Text(
+                              track.artist.isNotEmpty
+                                  ? '${track.artist} ›'
+                                  : 'Audifly Telegram Bulut',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: track.artist.isNotEmpty
+                                    ? t.accentLight
+                                    : Colors.white60,
+                                fontSize: 14,
+                              ),
+                            ),
                           ),
                         ],
                       ),
@@ -871,107 +1571,190 @@ class _NowPlayingSheet extends StatelessWidget {
                         color: liked ? const Color(0xFFFF6B8A) : Colors.white70,
                         size: 28,
                       ),
-                      onPressed: () => controller.toggleLike(track),
+                      onPressed: () => isRadio
+                          ? controller.toggleFavoriteRadio(radio)
+                          : controller.toggleLike(track),
                     ),
                   ],
                 ),
                 const SizedBox(height: 14),
-                StreamBuilder<Duration>(
-                  stream: controller.player.positionStream,
-                  builder: (_, snap) {
-                    final pos = snap.data ?? Duration.zero;
-                    final dur = controller.player.duration ??
-                        Duration(seconds: track.durationSeconds);
-                    final maxMs = dur.inMilliseconds > 0
-                        ? dur.inMilliseconds.toDouble()
-                        : 1.0;
-                    final val = pos.inMilliseconds.toDouble().clamp(0.0, maxMs);
-                    return Column(
+                if (isRadio)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 14, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: Colors.redAccent.withValues(alpha: 0.18),
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(
+                          color: Colors.redAccent.withValues(alpha: 0.5)),
+                    ),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
                       children: [
-                        Slider(
-                          value: val,
-                          max: maxMs,
-                          activeColor: const Color(0xFF8B5CF6),
-                          onChanged: (v) => controller.player
-                              .seek(Duration(milliseconds: v.round())),
-                        ),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text(formatDuration(pos),
-                                style: const TextStyle(
-                                    color: Colors.white54, fontSize: 12)),
-                            Text(formatDuration(dur),
-                                style: const TextStyle(
-                                    color: Colors.white54, fontSize: 12)),
-                          ],
-                        ),
+                        Icon(Icons.circle, size: 10, color: Colors.redAccent),
+                        SizedBox(width: 6),
+                        Text('CANLI YAYIN',
+                            style: TextStyle(
+                                color: Colors.redAccent,
+                                fontWeight: FontWeight.bold,
+                                fontSize: 12)),
                       ],
-                    );
-                  },
-                ),
+                    ),
+                  )
+                else
+                  StreamBuilder<Duration>(
+                    stream: controller.player.positionStream,
+                    builder: (_, snap) {
+                      final pos = snap.data ?? Duration.zero;
+                      final dur = controller.player.duration ??
+                          Duration(seconds: track.durationSeconds);
+                      final maxMs = dur.inMilliseconds > 0
+                          ? dur.inMilliseconds.toDouble()
+                          : 1.0;
+                      final val =
+                          pos.inMilliseconds.toDouble().clamp(0.0, maxMs);
+                      return Column(
+                        children: [
+                          Slider(
+                            value: val,
+                            max: maxMs,
+                            activeColor: t.accent,
+                            onChanged: (v) => controller.player
+                                .seek(Duration(milliseconds: v.round())),
+                          ),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text(formatDuration(pos),
+                                  style: const TextStyle(
+                                      color: Colors.white54, fontSize: 12)),
+                              Text(formatDuration(dur),
+                                  style: const TextStyle(
+                                      color: Colors.white54, fontSize: 12)),
+                            ],
+                          ),
+                        ],
+                      );
+                    },
+                  ),
                 const SizedBox(height: 8),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                  children: [
-                    IconButton(
-                      icon: Icon(
-                        Icons.shuffle,
-                        color: controller.shuffle
-                            ? const Color(0xFF8B5CF6)
-                            : Colors.white54,
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      IconButton(
+                        icon: Icon(
+                          Icons.shuffle,
+                          size: 22,
+                          color: controller.shuffle ? t.accentLight : Colors.white54,
+                        ),
+                        onPressed: controller.toggleShuffle,
                       ),
-                      onPressed: controller.toggleShuffle,
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.skip_previous, size: 36),
-                      onPressed: controller.playPrevious,
-                    ),
-                    IconButton(
-                      icon: Icon(
-                        controller.isPlaying
-                            ? Icons.pause_circle_filled
-                            : Icons.play_circle_filled,
-                        size: 64,
-                        color: const Color(0xFF8B5CF6),
+                      IconButton(
+                        icon: const Icon(Icons.skip_previous, size: 32),
+                        onPressed: controller.playPrevious,
                       ),
-                      onPressed: controller.togglePlayPause,
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.skip_next, size: 36),
-                      onPressed: controller.playNext,
-                    ),
-                    IconButton(
-                      icon: Icon(
-                        controller.repeatMode == AudiflyRepeatMode.one
-                            ? Icons.repeat_one
-                            : Icons.repeat,
-                        color: controller.repeatMode != AudiflyRepeatMode.off
-                            ? const Color(0xFF8B5CF6)
-                            : Colors.white54,
+                      if (!isRadio)
+                        IconButton(
+                          tooltip: '10 sn geri',
+                          icon: const Icon(Icons.replay_10, size: 26),
+                          onPressed: () =>
+                              controller.seekRelative(const Duration(seconds: -10)),
+                        ),
+                      IconButton(
+                        icon: Icon(
+                          controller.isPlaying
+                              ? Icons.pause_circle_filled
+                              : Icons.play_circle_filled,
+                          size: 62,
+                          color: t.accent,
+                        ),
+                        onPressed: controller.togglePlayPause,
                       ),
-                      onPressed: controller.cycleRepeat,
-                    ),
-                  ],
+                      if (!isRadio)
+                        IconButton(
+                          tooltip: '10 sn ileri',
+                          icon: const Icon(Icons.forward_10, size: 26),
+                          onPressed: () =>
+                              controller.seekRelative(const Duration(seconds: 10)),
+                        ),
+                      IconButton(
+                        icon: const Icon(Icons.skip_next, size: 32),
+                        onPressed: controller.playNext,
+                      ),
+                      IconButton(
+                        icon: Icon(
+                          controller.repeatMode == AudiflyRepeatMode.one
+                              ? Icons.repeat_one
+                              : Icons.repeat,
+                          size: 22,
+                          color: controller.repeatMode != AudiflyRepeatMode.off
+                              ? t.accentLight
+                              : Colors.white54,
+                        ),
+                        onPressed: controller.cycleRepeat,
+                      ),
+                    ],
+                  ),
                 ),
-                const SizedBox(height: 16),
+                const SizedBox(height: 12),
+                if (controller.nextTrackPreview != null)
+                  InkWell(
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: controller.playNext,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.06),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.skip_next,
+                              size: 16, color: Colors.white54),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              'Sırada: ${controller.nextTrackPreview!.title}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  color: Colors.white60, fontSize: 12),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                const SizedBox(height: 12),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                   children: [
+                    if (!isRadio)
+                      _ToolPill(
+                        icon: Icons.lyrics_outlined,
+                        label: 'Sözler',
+                        active: false,
+                        onTap: () => _openLyricsSheet(context, track),
+                      ),
                     _ToolPill(
-                      icon: Icons.lyrics_outlined,
-                      label: 'Sözler',
-                      active: false,
-                      onTap: () => _openLyricsSheet(context, track),
+                      icon: Icons.equalizer,
+                      label: 'EQ',
+                      active: controller.eqEnabled ||
+                          controller.loudnessBoostDb > 0.1,
+                      onTap: () => _openEqualizerSheet(context),
                     ),
-                    _ToolPill(
-                      icon: Icons.speed,
-                      label: controller.speedMode == AudiflySpeedMode.normal
-                          ? 'Hız'
-                          : '${controller.speedMode.speed}x',
-                      active: controller.speedMode != AudiflySpeedMode.normal,
-                      onTap: () => _openSpeedPicker(context),
-                    ),
+                    if (!isRadio)
+                      _ToolPill(
+                        icon: Icons.speed,
+                        label: controller.speedMode == AudiflySpeedMode.normal
+                            ? 'Hız'
+                            : '${controller.speedMode.speed}x',
+                        active: controller.speedMode != AudiflySpeedMode.normal,
+                        onTap: () => _openSpeedPicker(context),
+                      ),
                     _ToolPill(
                       icon: Icons.bedtime_outlined,
                       label: sleepRem != null
@@ -985,7 +1768,7 @@ class _NowPlayingSheet extends StatelessWidget {
                     _ToolPill(
                       icon: Icons.queue_music,
                       label: controller.upNextQueue.isEmpty
-                          ? 'Sıradaki'
+                          ? 'Sıra'
                           : 'Sıra (${controller.upNextQueue.length})',
                       active: controller.upNextQueue.isNotEmpty,
                       onTap: () => _openQueueSheet(context),
@@ -993,6 +1776,7 @@ class _NowPlayingSheet extends StatelessWidget {
                   ],
                 ),
               ],
+            ),
             ),
           ),
         );
@@ -1046,20 +1830,39 @@ class _LyricsSheet extends StatefulWidget {
 }
 
 class _LyricsSheetState extends State<_LyricsSheet> {
-  late final Future<LyricsData?> _future;
+  late AudiflyTrack _activeTrack;
+  late Future<LyricsData?> _future;
 
   @override
   void initState() {
     super.initState();
-    _future = widget.controller.lyrics.fetch(
-      widget.track.trackId,
-      widget.track.title,
-      widget.track.artist,
-    );
+    _activeTrack = widget.track;
+    _future = _loadFor(_activeTrack);
+    widget.controller.addListener(_onControllerChanged);
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_onControllerChanged);
+    super.dispose();
+  }
+
+  Future<LyricsData?> _loadFor(AudiflyTrack t) =>
+      widget.controller.lyrics.fetch(t.trackId, t.title, t.artist);
+
+  void _onControllerChanged() {
+    final now = widget.controller.currentTrack;
+    if (now != null && now.trackId != _activeTrack.trackId && mounted) {
+      setState(() {
+        _activeTrack = now;
+        _future = _loadFor(now);
+      });
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    final t = widget.controller.theme;
     return SafeArea(
       child: SizedBox(
         height: MediaQuery.of(context).size.height * 0.72,
@@ -1069,16 +1872,33 @@ class _LyricsSheetState extends State<_LyricsSheet> {
               padding: const EdgeInsets.fromLTRB(20, 16, 12, 10),
               child: Row(
                 children: [
-                  const Icon(Icons.lyrics, color: Color(0xFF8B5CF6)),
+                  Icon(Icons.lyrics, color: t.accentLight),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      widget.track.title,
+                      _activeTrack.title,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
                           fontSize: 16, fontWeight: FontWeight.bold),
                     ),
+                  ),
+                  IconButton(
+                    tooltip: 'Sözleri Kopyala',
+                    icon: const Icon(Icons.copy_all_outlined, size: 20),
+                    onPressed: () async {
+                      final d = await _future;
+                      if (d == null || d.isEmpty) return;
+                      final text = d.hasSynced
+                          ? d.synced.map((l) => l.text).join('\n')
+                          : d.plain;
+                      await Clipboard.setData(ClipboardData(text: text));
+                      if (!context.mounted) return;
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                            content: Text('📋 Şarkı sözleri kopyalandı!')),
+                      );
+                    },
                   ),
                   IconButton(
                     icon: const Icon(Icons.close),
@@ -1114,18 +1934,26 @@ class _LyricsSheetState extends State<_LyricsSheet> {
                       ),
                     );
                   }
-                  return StreamBuilder<Duration>(
-                    stream: widget.controller.player.positionStream,
-                    builder: (_, posSnap) {
-                      final pos = posSnap.data ?? Duration.zero;
-                      int activeIdx = -1;
-                      for (int i = 0; i < data.synced.length; i++) {
-                        if (pos >= data.synced[i].time) {
-                          activeIdx = i;
-                        } else {
-                          break;
+                  // Sadece aktif satır index'i değiştiğinde rebuild et (performans)
+                  final activeIndexStream = widget
+                      .controller.player.positionStream
+                      .map((pos) {
+                        int idx = -1;
+                        for (int i = 0; i < data.synced.length; i++) {
+                          if (pos >= data.synced[i].time) {
+                            idx = i;
+                          } else {
+                            break;
+                          }
                         }
-                      }
+                        return idx;
+                      })
+                      .distinct();
+                  return StreamBuilder<int>(
+                    stream: activeIndexStream,
+                    initialData: -1,
+                    builder: (_, idxSnap) {
+                      final activeIdx = idxSnap.data ?? -1;
                       return ListView.builder(
                         padding: const EdgeInsets.symmetric(
                             horizontal: 20, vertical: 16),
@@ -1146,7 +1974,7 @@ class _LyricsSheetState extends State<_LyricsSheet> {
                                       ? FontWeight.bold
                                       : FontWeight.normal,
                                   color: isCurrent
-                                      ? const Color(0xFFA78BFA)
+                                      ? t.accentLight
                                       : Colors.white54,
                                 ),
                               ),
@@ -1161,6 +1989,382 @@ class _LyricsSheetState extends State<_LyricsSheet> {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+
+class _EqualizerSheet extends StatefulWidget {
+  final AudioController controller;
+
+  const _EqualizerSheet({required this.controller});
+
+  @override
+  State<_EqualizerSheet> createState() => _EqualizerSheetState();
+}
+
+class _EqualizerSheetState extends State<_EqualizerSheet> {
+  late final Future<AndroidEqualizerParameters> _eqParamsFuture;
+
+  @override
+  void initState() {
+    super.initState();
+    _eqParamsFuture = widget.controller.equalizer.parameters;
+  }
+
+  String _fmtFreq(double hz) {
+    if (hz >= 1000) {
+      return '${(hz / 1000).toStringAsFixed(hz % 1000 == 0 ? 0 : 1)}k';
+    }
+    return '${hz.round()}Hz';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = widget.controller;
+    return AnimatedBuilder(
+      animation: controller,
+      builder: (context, _) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.equalizer, color: controller.theme.accentLight),
+                  const SizedBox(width: 10),
+                  const Text(
+                    'Ekolayzer',
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                  ),
+                  const Spacer(),
+                  Switch(
+                    value: controller.eqEnabled,
+                    activeThumbColor: controller.theme.accent,
+                    onChanged: controller.setEqEnabled,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  for (final preset in AudioController.eqPresets.keys)
+                    ChoiceChip(
+                      label: Text(preset),
+                      selected: controller.activeEqPreset == preset,
+                      selectedColor: controller.theme.accent,
+                      backgroundColor: controller.theme.bg,
+                      onSelected: (_) => controller.applyEqPreset(preset),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              FutureBuilder<AndroidEqualizerParameters>(
+                future: _eqParamsFuture,
+                builder: (_, snap) {
+                  if (!snap.hasData) {
+                    return const Padding(
+                      padding: EdgeInsets.all(20),
+                      child: Text(
+                        'Ekolayzer bantları müzik çalarken aktif olur.',
+                        style: TextStyle(color: Colors.white54, fontSize: 13),
+                      ),
+                    );
+                  }
+                  final params = snap.data!;
+                  return SizedBox(
+                    height: 190,
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                      children: [
+                        for (final band in params.bands)
+                          Expanded(
+                            child: Column(
+                              children: [
+                                StreamBuilder<double>(
+                                  stream: band.gainStream,
+                                  initialData: band.gain,
+                                  builder: (_, gSnap) {
+                                    final gain = (gSnap.data ?? 0.0)
+                                        .clamp(params.minDecibels,
+                                            params.maxDecibels);
+                                    return Expanded(
+                                      child: Column(
+                                        children: [
+                                          Text(
+                                            '${gain >= 0 ? "+" : ""}${gain.toStringAsFixed(0)}',
+                                            style: const TextStyle(
+                                                fontSize: 11,
+                                                color: Colors.white60),
+                                          ),
+                                          Expanded(
+                                            child: RotatedBox(
+                                              quarterTurns: 3,
+                                              child: Slider(
+                                                min: params.minDecibels,
+                                                max: params.maxDecibels,
+                                                value: gain,
+                                                activeColor:
+                                                    controller.theme.accent,
+                                                onChanged: controller.eqEnabled
+                                                    ? (v) => band.setGain(v)
+                                                    : null,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    );
+                                  },
+                                ),
+                                Text(
+                                  _fmtFreq(band.centerFrequency),
+                                  style: const TextStyle(
+                                      fontSize: 11, color: Colors.white54),
+                                ),
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+              const SizedBox(height: 10),
+              const Divider(height: 1, color: Colors.white12),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Icon(Icons.volume_up_rounded,
+                      size: 20, color: controller.theme.accentLight),
+                  const SizedBox(width: 8),
+                  const Text('Ses Güçlendirici (Boost)',
+                      style: TextStyle(fontSize: 13)),
+                  const Spacer(),
+                  Text(
+                    '+${controller.loudnessBoostDb.toStringAsFixed(0)} dB',
+                    style: const TextStyle(color: Colors.white60, fontSize: 12),
+                  ),
+                ],
+              ),
+              Slider(
+                min: 0.0,
+                max: 10.0,
+                divisions: 10,
+                value: controller.loudnessBoostDb,
+                activeColor: controller.theme.accent,
+                onChanged: controller.setLoudnessBoost,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _YouTubeSearchSheet extends StatefulWidget {
+  final AudioController controller;
+
+  const _YouTubeSearchSheet({required this.controller});
+
+  @override
+  State<_YouTubeSearchSheet> createState() => _YouTubeSearchSheetState();
+}
+
+class _YouTubeSearchSheetState extends State<_YouTubeSearchSheet> {
+  final TextEditingController _ctrl = TextEditingController();
+  List<YouTubeSearchResult> _results = const [];
+  final Set<String> _sentIds = {};
+  bool _loading = false;
+  String _hint = 'YouTube\'da şarkı veya sanatçı ara…';
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _search() async {
+    final q = _ctrl.text.trim();
+    if (q.isEmpty) return;
+    setState(() {
+      _loading = true;
+      _hint = 'Aranıyor…';
+    });
+    final list = await widget.controller.youtubeSearch.search(q);
+    if (!mounted) return;
+    setState(() {
+      _loading = false;
+      _results = list;
+      _hint = list.isEmpty ? 'Sonuç bulunamadı.' : '';
+    });
+  }
+
+  Future<void> _sendToLibrary(YouTubeSearchResult item) async {
+    final ok = await widget.controller.telegram.sendLinkToGroup(
+      widget.controller.botToken,
+      widget.controller.chatId,
+      item.webpageUrl,
+    );
+    if (!mounted) return;
+    if (ok) {
+      setState(() => _sentIds.add(item.videoId));
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(ok
+            ? '✈️ "${item.title}" Telegram\'a gönderildi — PC Audifly otomatik ekleyip yükleyecek!'
+            : '🔴 Gönderilemedi. Telegram ayarlarını kontrol et.'),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ctrl = widget.controller;
+    final archiveIds = {for (final t in ctrl.allArchiveTracks) t.trackId: t};
+    return DraggableScrollableSheet(
+      initialChildSize: 0.85,
+      minChildSize: 0.5,
+      maxChildSize: 0.95,
+      expand: false,
+      builder: (_, scrollCtrl) => Column(
+        children: [
+          const SizedBox(height: 10),
+          Container(
+            width: 40,
+            height: 4,
+            decoration: BoxDecoration(
+              color: Colors.white24,
+              borderRadius: BorderRadius.circular(2),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+            child: Row(
+              children: [
+                Icon(Icons.travel_explore, color: ctrl.theme.accentLight),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text(
+                    'YouTube\'da Şarkı Ara',
+                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close),
+                  onPressed: () => Navigator.pop(context),
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: TextField(
+              controller: _ctrl,
+              autofocus: true,
+              textInputAction: TextInputAction.search,
+              onSubmitted: (_) => _search(),
+              decoration: InputDecoration(
+                hintText: 'Şarkı, sanatçı veya klip adı…',
+                prefixIcon: const Icon(Icons.search),
+                suffixIcon: IconButton(
+                  icon: const Icon(Icons.arrow_forward_rounded),
+                  onPressed: _loading ? null : _search,
+                ),
+                filled: true,
+                fillColor: const Color(0xFF161622),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: BorderSide.none,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          if (_loading)
+            const Padding(
+              padding: EdgeInsets.all(24),
+              child: CircularProgressIndicator(),
+            )
+          else if (_results.isEmpty)
+            Expanded(
+              child: Center(
+                child: Text(
+                  _hint,
+                  style: const TextStyle(color: Colors.white54),
+                ),
+              ),
+            )
+          else
+            Expanded(
+              child: ListView.builder(
+                controller: scrollCtrl,
+                itemCount: _results.length,
+                itemBuilder: (_, idx) {
+                  final item = _results[idx];
+                  final inArchive = archiveIds[item.videoId];
+                  final sent = _sentIds.contains(item.videoId);
+                  return ListTile(
+                    leading: ClipRRect(
+                      borderRadius: BorderRadius.circular(8),
+                      child: item.thumbnailUrl != null
+                          ? Image.network(
+                              item.thumbnailUrl!,
+                              width: 52,
+                              height: 40,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, _, _) =>
+                                  const Icon(Icons.music_note),
+                            )
+                          : const Icon(Icons.music_note),
+                    ),
+                    title: Text(
+                      item.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 13.5),
+                    ),
+                    subtitle: Text(
+                      [
+                        if (item.artist.isNotEmpty) item.artist,
+                        if (item.durationText.isNotEmpty) item.durationText,
+                      ].join(' • '),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style:
+                          const TextStyle(color: Colors.white54, fontSize: 12),
+                    ),
+                    trailing: inArchive != null
+                        ? FilledButton.tonalIcon(
+                            onPressed: () {
+                              Navigator.pop(context);
+                              final all = ctrl.allArchiveTracks;
+                              final i = all.indexWhere(
+                                  (t) => t.trackId == inArchive.trackId);
+                              if (i >= 0) ctrl.playFromPlaylist(all, i);
+                            },
+                            icon: const Icon(Icons.play_arrow, size: 16),
+                            label: const Text('Çal'),
+                          )
+                        : OutlinedButton.icon(
+                            onPressed: sent ? null : () => _sendToLibrary(item),
+                            icon: Icon(
+                              sent ? Icons.check : Icons.send_outlined,
+                              size: 16,
+                            ),
+                            label: Text(sent ? 'Eklendi' : 'Ekle'),
+                          ),
+                  );
+                },
+              ),
+            ),
+        ],
       ),
     );
   }

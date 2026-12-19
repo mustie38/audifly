@@ -153,6 +153,8 @@ class SettingsView(QWidget):
     tgSyncDone = Signal(bool, str)
     tgLibBackupDone = Signal(bool, str)
     tgLibRestoreReady = Signal(bool, str)
+    fbAuthDone = Signal(bool, str, dict)
+    fbSyncDone = Signal(bool, str)
 
     # Kaydet / geri dön — MainWindow bu sinyallere göre view_stack'i değiştirir
     saved = Signal()
@@ -797,7 +799,79 @@ class SettingsView(QWidget):
             "Tüm çalma listelerini ve beğenilerini Telegram'a yedekle veya geri yükle."))
         tg_card.layout().addWidget(self.tg_status_label)
 
-        return self._scroll_page(cache_card, tg_card, backup_card)
+        # --- Firebase Bulut Senkronizasyonu (PC ↔ Mobil) ---
+        fb_card = self._card("🔥 Firebase Hesap Senkronizasyonu (PC ↔ Mobil)")
+        fb_note = QLabel(
+            "Aynı e-posta/şifre ile hem PC'de hem Android Audifly'da giriş yap: "
+            "çalma listelerin, beğenilerin, dinlenme sayıların ve çalan şarkı durumun "
+            "iki cihaz arasında otomatik eşitlenir."
+        )
+        fb_note.setObjectName("Muted")
+        fb_note.setWordWrap(True)
+        fb_card.layout().addWidget(fb_note)
+        fb_card.layout().addSpacing(6)
+
+        self.fb_google_btn = QPushButton("🌐  Google ile Giriş Yap")
+        self.fb_google_btn.setObjectName("Primary")
+        self.fb_google_btn.setCursor(Qt.PointingHandCursor)
+        self.fb_google_btn.clicked.connect(self._fb_google_auth)
+        fb_card.layout().addWidget(self.fb_google_btn)
+        fb_card.layout().addSpacing(8)
+
+        fb_form = QFormLayout()
+        fb_form.setSpacing(10)
+        self.fb_email_edit = QLineEdit(self.settings.get("firebase_email", ""))
+        self.fb_email_edit.setPlaceholderText("ornek@gmail.com")
+        fb_form.addRow("E-posta:", self.fb_email_edit)
+        self.fb_pass_edit = QLineEdit()
+        self.fb_pass_edit.setEchoMode(QLineEdit.Password)
+        self.fb_pass_edit.setPlaceholderText("En az 6 karakter")
+        fb_form.addRow("Şifre:", self.fb_pass_edit)
+        fb_card.layout().addLayout(fb_form)
+        fb_card.layout().addSpacing(6)
+
+        self.fb_signin_btn = QPushButton("🔑  Giriş Yap")
+        self.fb_signin_btn.setObjectName("Secondary")
+        self.fb_signin_btn.setCursor(Qt.PointingHandCursor)
+        self.fb_signin_btn.clicked.connect(lambda: self._fb_auth(signup=False))
+
+        self.fb_signup_btn = QPushButton("✨  Kayıt Ol")
+        self.fb_signup_btn.setObjectName("Secondary")
+        self.fb_signup_btn.setCursor(Qt.PointingHandCursor)
+        self.fb_signup_btn.clicked.connect(lambda: self._fb_auth(signup=True))
+
+        self.fb_sync_btn = QPushButton("🔄  Şimdi Senkronize Et")
+        self.fb_sync_btn.setObjectName("Secondary")
+        self.fb_sync_btn.setCursor(Qt.PointingHandCursor)
+        self.fb_sync_btn.clicked.connect(self._fb_sync_now)
+
+        self.fb_signout_btn = QPushButton("🚪  Çıkış Yap")
+        self.fb_signout_btn.setObjectName("Secondary")
+        self.fb_signout_btn.setCursor(Qt.PointingHandCursor)
+        self.fb_signout_btn.clicked.connect(self._fb_sign_out)
+
+        fb_connected = bool(self.settings.get("firebase_sync_enabled") and self.settings.get("firebase_refresh_token"))
+        self.fb_status_label = QLabel(
+            f"🟢 Bağlı: {self.settings.get('firebase_email', '')}" if fb_connected else "⚪ Giriş yapılmadı"
+        )
+        self.fb_status_label.setObjectName("Muted")
+        self.fb_status_label.setWordWrap(True)
+        self.fb_sync_btn.setEnabled(fb_connected)
+        self.fb_signout_btn.setEnabled(fb_connected)
+
+        self.fbAuthDone.connect(self._on_fb_auth_done)
+        self.fbSyncDone.connect(self._on_fb_sync_done)
+
+        fb_card.layout().addWidget(self._row(
+            "Hesap",
+            self._hbox(self.fb_signin_btn, self.fb_signup_btn),
+            "İlk kez kullanıyorsan 'Kayıt Ol' ile hesabını oluştur; telefonda aynı hesapla 'Giriş Yap' de."))
+        fb_card.layout().addWidget(self._row(
+            "Eşitleme",
+            self._hbox(self.fb_sync_btn, self.fb_signout_btn)))
+        fb_card.layout().addWidget(self.fb_status_label)
+
+        return self._scroll_page(cache_card, fb_card, tg_card, backup_card)
 
     def _build_integrations_page(self) -> QWidget:
         spotify_card = self._card("Spotify İçe Aktarma")
@@ -1344,6 +1418,88 @@ class SettingsView(QWidget):
             self._refresh_tg_stats_label()
         prefix = "🟢 " if ok else "🔴 "
         self.tg_status_label.setText(prefix + message)
+
+    # --- Firebase Bulut Senkronizasyonu ---
+    def _fb_google_auth(self):
+        self.fb_google_btn.setEnabled(False)
+        self.fb_signin_btn.setEnabled(False)
+        self.fb_signup_btn.setEnabled(False)
+        self.fb_status_label.setText("🌐 Tarayıcı açılıyor — Google hesabını seç…")
+
+        def worker():
+            from mustiefly_qt.services.firebase_sync import FirebaseSyncService
+            svc = FirebaseSyncService()
+            ok, msg, info = svc.sign_in_with_google()
+            self.fbAuthDone.emit(ok, msg, info)
+
+        threading.Thread(target=worker, daemon=True, name="fb-google-auth").start()
+
+    def _fb_auth(self, *, signup: bool):
+        email = self.fb_email_edit.text().strip()
+        pw = self.fb_pass_edit.text()
+        if not email or not pw:
+            self.fb_status_label.setText("🔴 E-posta ve şifre gerekli.")
+            return
+        self.fb_google_btn.setEnabled(False)
+        self.fb_signin_btn.setEnabled(False)
+        self.fb_signup_btn.setEnabled(False)
+        self.fb_status_label.setText("⏳ Firebase'e bağlanılıyor…")
+
+        def worker():
+            from mustiefly_qt.services.firebase_sync import FirebaseSyncService
+            svc = FirebaseSyncService()
+            ok, msg, info = svc.sign_up(email, pw) if signup else svc.sign_in(email, pw)
+            self.fbAuthDone.emit(ok, msg, info)
+
+        threading.Thread(target=worker, daemon=True, name="fb-auth").start()
+
+    def _on_fb_auth_done(self, ok: bool, message: str, info: dict):
+        self.fb_google_btn.setEnabled(True)
+        self.fb_signin_btn.setEnabled(True)
+        self.fb_signup_btn.setEnabled(True)
+        if ok and info:
+            self.settings["firebase_sync_enabled"] = True
+            self.settings["firebase_email"] = info.get("email", "")
+            self.settings["firebase_uid"] = info.get("uid", "")
+            self.settings["firebase_refresh_token"] = info.get("refresh_token", "")
+            self.fb_email_edit.setText(info.get("email", ""))
+            self.fb_pass_edit.clear()
+            self._save_settings_file()
+            self.fb_sync_btn.setEnabled(True)
+            self.fb_signout_btn.setEnabled(True)
+            self.fb_status_label.setText(f"🟢 {message} — senkronize ediliyor…")
+            parent = self.window()
+            if parent is not None and hasattr(parent, "refresh_firebase_sync_config"):
+                parent.refresh_firebase_sync_config()
+        else:
+            self.fb_status_label.setText(f"🔴 {message}")
+
+    def _fb_sync_now(self):
+        parent = self.window()
+        if parent is None or not hasattr(parent, "trigger_firebase_sync_now"):
+            self.fb_status_label.setText("🔴 Ana pencere bulunamadı.")
+            return
+        self.fb_sync_btn.setEnabled(False)
+        self.fb_status_label.setText("⏳ Firebase ile senkronize ediliyor…")
+        parent.trigger_firebase_sync_now(
+            on_done=lambda ok, msg: self.fbSyncDone.emit(ok, msg)
+        )
+
+    def _on_fb_sync_done(self, ok: bool, message: str):
+        self.fb_sync_btn.setEnabled(True)
+        self.fb_status_label.setText(("🟢 " if ok else "🔴 ") + message)
+
+    def _fb_sign_out(self):
+        self.settings["firebase_sync_enabled"] = False
+        self.settings["firebase_uid"] = ""
+        self.settings["firebase_refresh_token"] = ""
+        self._save_settings_file()
+        self.fb_sync_btn.setEnabled(False)
+        self.fb_signout_btn.setEnabled(False)
+        self.fb_status_label.setText("⚪ Oturum kapatıldı.")
+        parent = self.window()
+        if parent is not None and hasattr(parent, "refresh_firebase_sync_config"):
+            parent.refresh_firebase_sync_config()
 
     def _save_settings_file(self):
         from mustiefly_qt.auth.service import save_settings_for

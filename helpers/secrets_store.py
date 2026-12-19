@@ -12,7 +12,7 @@ SERVICE_NAME = "Audifly"
 LEGACY_SERVICE_NAME = "Mustiefly"   # eski sürümde kaydedilmiş gizli değerler okunabilsin
 SECRET_SETTING_KEYS = (
     "spotify_client_secret", "spotify_refresh_token", "spotify_access_token",
-    "telegram_cache_bot_token",
+    "telegram_cache_bot_token", "firebase_refresh_token",
 )
 
 try:

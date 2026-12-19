@@ -1,0 +1,281 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — Audifly Sync (PC + Android Music Player)
+// ===============================================================
+//
+// This security rules file assumes the following data structures:
+//
+// Collection: /users/{userId}/sync
+// Allowed Document IDs: 'library', 'playback', 'command', 'profile' (strictly enforced)
+// Access: Strictly owner-only (request.auth != null && request.auth.uid == userId).
+//         No parent /users/{userId} document is required or exposed.
+//         Collection-wide list is denied; direct document get/create/update/delete only.
+//
+// Document: /users/{userId}/sync/library
+// Fields:
+//   - playlists: map (optional, max 200 entries) - Synced user playlists
+//   - likedIds: list (optional, max 5000 items) - Liked track keys
+//   - recentIds: list (optional, max 200 items) - Recently played track keys
+//   - playCounts: map (optional, max 10000 entries) - Per-track play counts
+//   - updatedAt: int (required, >= 0) - Last update epoch timestamp
+//   - updatedBy: string (required, enum: 'pc' | 'mobile') - Source device
+//   - schemaVersion: int (required, 1..100) - Sync payload schema version
+//
+// Document: /users/{userId}/sync/playback
+// Fields:
+//   - device: string (required, enum: 'pc' | 'mobile') - Active playback device
+//   - title: string (required, max 300 chars) - Current track title
+//   - artist: string (required, max 300 chars) - Current track artist
+//   - trackKey: string (required, max 500 chars) - Canonical track identifier
+//   - playing: bool (required) - Whether playback is currently active
+//   - positionMs: int (required, 0..86400000) - Current playback position in ms
+//   - durationMs: int (required, 0..86400000) - Current track duration in ms
+//   - updatedAt: int (required, >= 0) - Last update epoch timestamp
+//
+// Document: /users/{userId}/sync/command
+// Fields:
+//   - id: string (required, 1..100 chars) - Unique command identifier
+//   - target: string (required, enum: 'pc' | 'mobile') - Target device
+//   - action: string (required, enum: 'toggle' | 'next' | 'prev' | 'seek' | 'volume' | 'play_track') - Command action
+//   - trackKey: string (optional, max 500 chars) - Track identifier for play_track
+//   - positionMs: int (optional, 0..86400000) - Target seek position in ms
+//   - volume: int (optional, 0..100) - Target volume level
+//   - createdAt: int (required, >= 0) - Command creation epoch timestamp
+//   - consumed: bool (required) - Whether target device has consumed the command
+//
+// Document: /users/{userId}/sync/profile
+// Fields:
+//   - username: string (required, 3..32 chars, ^[A-Za-z0-9._-]+$) - User handle
+//   - displayName: string (optional, max 60 chars) - User display name
+//   - bio: string (optional, max 200 chars) - Short profile biography
+//   - avatarEmoji: string (optional, max 16 chars) - Profile avatar emoji
+//   - avatarColor: string (optional, max 16 chars) - Profile avatar color token/hex
+//   - email: string (optional, max 200 chars) - Account email (PII, owner-only)
+//   - createdAt: int (optional, >= 0) - Profile creation epoch timestamp
+//   - updatedAt: int (required, >= 0) - Last update epoch timestamp
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request is from an authenticated user
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user owns the target userId namespace
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Ensure the document contains only explicitly allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Ensure all required fields are present
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate device identifier enum
+    function isValidDevice(val) {
+      return val is string && val in ['pc', 'mobile'];
+    }
+
+    // Validate string type and maximum length
+    function isValidString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    // Validate non-negative integer
+    function isValidNonNegativeInt(val) {
+      return val is int && val >= 0;
+    }
+
+    // Validate optional list field with maximum element count
+    // Note: Firestore CEL cannot iterate arbitrary list elements; size and type are enforced.
+    function isValidOptionalList(data, field, maxSize) {
+      return !(field in data) || (data[field] is list && data[field].size() <= maxSize);
+    }
+
+    // Validate optional map field with maximum key count
+    function isValidOptionalMap(data, field, maxSize) {
+      return !(field in data) || (data[field] is map && data[field].size() <= maxSize);
+    }
+
+    // Validate optional string field with maximum length
+    function isValidOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    // Validate optional integer field within inclusive range
+    function isValidOptionalIntRange(data, field, minVal, maxVal) {
+      return !(field in data) ||
+             (data[field] is int && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    // Validate optional non-negative integer field
+    function isValidOptionalNonNegativeInt(data, field) {
+      return !(field in data) || isValidNonNegativeInt(data[field]);
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update rules)
+    // ===============================================================
+
+    function isValidLibrary(data) {
+      return hasOnlyAllowedFields([
+               'playlists',
+               'likedIds',
+               'recentIds',
+               'playCounts',
+               'updatedAt',
+               'updatedBy',
+               'schemaVersion'
+             ]) &&
+             hasRequiredFields(['updatedAt', 'updatedBy', 'schemaVersion']) &&
+             isValidOptionalMap(data, 'playlists', 200) &&
+             isValidOptionalList(data, 'likedIds', 5000) &&
+             isValidOptionalList(data, 'recentIds', 200) &&
+             isValidOptionalMap(data, 'playCounts', 10000) &&
+             isValidNonNegativeInt(data.updatedAt) &&
+             isValidDevice(data.updatedBy) &&
+             data.schemaVersion is int &&
+             data.schemaVersion >= 1 &&
+             data.schemaVersion <= 100;
+    }
+
+    function isValidPlayback(data) {
+      return hasOnlyAllowedFields([
+               'device',
+               'title',
+               'artist',
+               'trackKey',
+               'playing',
+               'positionMs',
+               'durationMs',
+               'updatedAt'
+             ]) &&
+             hasRequiredFields([
+               'device',
+               'title',
+               'artist',
+               'trackKey',
+               'playing',
+               'positionMs',
+               'durationMs',
+               'updatedAt'
+             ]) &&
+             isValidDevice(data.device) &&
+             isValidString(data.title, 300) &&
+             isValidString(data.artist, 300) &&
+             isValidString(data.trackKey, 500) &&
+             data.playing is bool &&
+             data.positionMs is int && data.positionMs >= 0 && data.positionMs <= 86400000 &&
+             data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 86400000 &&
+             isValidNonNegativeInt(data.updatedAt);
+    }
+
+    function isValidCommand(data) {
+      return hasOnlyAllowedFields([
+               'id',
+               'target',
+               'action',
+               'trackKey',
+               'positionMs',
+               'volume',
+               'createdAt',
+               'consumed'
+             ]) &&
+             hasRequiredFields([
+               'id',
+               'target',
+               'action',
+               'createdAt',
+               'consumed'
+             ]) &&
+             data.id is string && data.id.size() >= 1 && data.id.size() <= 100 &&
+             isValidDevice(data.target) &&
+             data.action is string &&
+             data.action in ['toggle', 'next', 'prev', 'seek', 'volume', 'play_track'] &&
+             isValidOptionalString(data, 'trackKey', 500) &&
+             isValidOptionalIntRange(data, 'positionMs', 0, 86400000) &&
+             isValidOptionalIntRange(data, 'volume', 0, 100) &&
+             isValidNonNegativeInt(data.createdAt) &&
+             data.consumed is bool;
+    }
+
+    function isValidProfile(data) {
+      return hasOnlyAllowedFields([
+               'username',
+               'displayName',
+               'bio',
+               'avatarEmoji',
+               'avatarColor',
+               'email',
+               'createdAt',
+               'updatedAt'
+             ]) &&
+             hasRequiredFields(['username', 'updatedAt']) &&
+             data.username is string &&
+             data.username.size() >= 3 &&
+             data.username.size() <= 32 &&
+             data.username.matches('^[A-Za-z0-9._-]+$') &&
+             isValidOptionalString(data, 'displayName', 60) &&
+             isValidOptionalString(data, 'bio', 200) &&
+             isValidOptionalString(data, 'avatarEmoji', 16) &&
+             isValidOptionalString(data, 'avatarColor', 16) &&
+             isValidOptionalString(data, 'email', 200) &&
+             isValidOptionalNonNegativeInt(data, 'createdAt') &&
+             isValidNonNegativeInt(data.updatedAt);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Synced music library state (playlists, likes, recents, play counts)
+    match /users/{userId}/sync/library {
+      allow get: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidLibrary(request.resource.data);
+      allow update: if isOwner(userId) && isValidLibrary(request.resource.data);
+      allow delete: if isOwner(userId);
+    }
+
+    // Live cross-device "now playing" playback state & handoff
+    match /users/{userId}/sync/playback {
+      allow get: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidPlayback(request.resource.data);
+      allow update: if isOwner(userId) && isValidPlayback(request.resource.data);
+      allow delete: if isOwner(userId);
+    }
+
+    // Cross-device remote playback control command slot
+    match /users/{userId}/sync/command {
+      allow get: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidCommand(request.resource.data);
+      allow update: if isOwner(userId) && isValidCommand(request.resource.data);
+      allow delete: if isOwner(userId);
+    }
+
+    // User sync profile metadata (contains PII: strictly owner-only)
+    match /users/{userId}/sync/profile {
+      allow get: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidProfile(request.resource.data);
+      allow update: if isOwner(userId) && isValidProfile(request.resource.data);
+      allow delete: if isOwner(userId);
+    }
+
+    // Default deny all other paths and operations
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

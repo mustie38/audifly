@@ -73,6 +73,8 @@ class MainWindow(QMainWindow):
     updateNotice = Signal(str)  # arka plandaki yt-dlp güncelleme kontrolünden
     _tgIncomingSong = Signal(dict)  # Telegram grubuna atılan YouTube linkinden gelen şarkı
     _tgIncomingPlaylist = Signal(str, list)  # Telegram grubuna atılan YouTube çalma listesi
+    _fbRemoteLibrary = Signal(dict)  # Firebase Firestore'dan gelen uzak kütüphane güncellemesi
+    _fbRemoteCommand = Signal(dict)  # Mobilden Firebase üzerinden gelen uzaktan kumanda komutu
 
     def __init__(self, username: str, paths: AppPaths, settings: dict):
         super().__init__()
@@ -153,6 +155,35 @@ class MainWindow(QMainWindow):
         from mustiefly_qt.services.connect_server import AudiflyConnectService
         self.connect_server = AudiflyConnectService(self.store, self.playback, self.thumbnails, parent=self)
 
+        # Firebase Bulut Senkronizasyonu (PC ↔ Mobil: listeler, beğeniler, çalan durumu)
+        from mustiefly_qt.services.firebase_sync import FirebaseSyncService
+        self.firebase_sync = FirebaseSyncService()
+        self.firebase_sync.configure(
+            enabled=bool(settings.get("firebase_sync_enabled", False)),
+            email=settings.get("firebase_email", ""),
+            uid=settings.get("firebase_uid", ""),
+            refresh_token=settings.get("firebase_refresh_token", ""),
+        )
+        self._fb_last_remote_ts = 0
+        self._fb_push_timer = QTimer(self)
+        self._fb_push_timer.setSingleShot(True)
+        self._fb_push_timer.setInterval(5000)
+        self._fb_push_timer.timeout.connect(self._fb_push_library_bg)
+        self._fb_poll_timer = QTimer(self)
+        self._fb_poll_timer.setInterval(25_000)
+        self._fb_poll_timer.timeout.connect(self._fb_periodic_sync_bg)
+        self._fb_cmd_timer = QTimer(self)
+        self._fb_cmd_timer.setInterval(5_000)
+        self._fb_cmd_timer.timeout.connect(self._fb_poll_command_bg)
+        self._fb_last_cmd_id = ""
+        self._fbRemoteLibrary.connect(self._apply_fb_remote_library)
+        self._fbRemoteCommand.connect(self._execute_fb_remote_command)
+        self.store.playlistsChanged.connect(self._schedule_fb_push)
+        if self.firebase_sync.is_active:
+            QTimer.singleShot(3500, self._fb_periodic_sync_bg)
+            self._fb_poll_timer.start()
+            self._fb_cmd_timer.start()
+
         # --- Merkezi düzen ---
         central = QWidget()
         self.setCentralWidget(central)
@@ -220,6 +251,18 @@ class MainWindow(QMainWindow):
         self.artist_view = ArtistDetailView(self.store, self.playback, self.thumbnails, parent=self)
         self._pre_artist_index = 0
 
+        from mustiefly_qt.views.profile_view import ProfileView
+        self.profile_view = ProfileView(
+            username=username,
+            store=self.store,
+            settings=self.settings,
+            firebase_sync=self.firebase_sync,
+            save_settings_cb=self.save_settings,
+            parent=self,
+        )
+        self.profile_view.playSongRequested.connect(self._play_single_track)
+        self.profile_view.logoutRequested.connect(self._logout_account)
+
         self.view_stack = QStackedWidget()
         self.view_stack.addWidget(self.home_view)      # index 0
         self.view_stack.addWidget(self.library_view)   # index 1
@@ -232,6 +275,7 @@ class MainWindow(QMainWindow):
         self.view_stack.addWidget(self.mixes_view)      # index 8
         self.view_stack.addWidget(self.wrapped_view)    # index 9
         self.view_stack.addWidget(self.artist_view)     # index 10
+        self.view_stack.addWidget(self.profile_view)    # index 11
         content.addWidget(self.view_stack, stretch=1)
 
         self.now_playing_panel = NowPlayingPanel(self.store, self.playback, self.thumbnails)
@@ -549,6 +593,12 @@ class MainWindow(QMainWindow):
     def _quit_app(self):
         """Tepsi menüsündeki 'Çıkış' — minimize_to_tray açıkken bile gerçekten kapatır."""
         self._really_quit = True
+        if hasattr(self, "_fb_push_timer"):
+            self._fb_push_timer.stop()
+        if hasattr(self, "_fb_poll_timer"):
+            self._fb_poll_timer.stop()
+        if hasattr(self, "_fb_cmd_timer"):
+            self._fb_cmd_timer.stop()
         if hasattr(self, "_tg_poll_timer"):
             self._tg_poll_timer.stop()
         self.close()
@@ -999,10 +1049,22 @@ class MainWindow(QMainWindow):
             "forgotten": lambda: self.show_smart_list("forgotten"),
             "smart_rules": self.show_smart_rules_dialog,
             "stats": self.show_stats_view,
+            "profile": self.show_profile_view,
         }
         handler = routes.get(key)
         if handler:
             handler()
+
+    def show_profile_view(self):
+        self.profile_view.refresh()
+        self.profile_view.pull_from_cloud()
+        self.view_stack.setCurrentWidget(self.profile_view)
+
+    def _logout_account(self):
+        from mustiefly_qt.auth.service import logout_current_user
+        logout_current_user()
+        self._really_quit = True
+        self.close()
 
     # --- Dinamik tema (kapak → vurgu rengi) ---
     def _on_thumb_for_accent(self, key: str):
@@ -1719,6 +1781,189 @@ class MainWindow(QMainWindow):
                 (self.width() - w) // 2, self.height() - self.snackbar.sizeHint().height() - 110,
                 w, self.snackbar.sizeHint().height())
 
+    # --- Firebase Bulut Senkronizasyonu (PC ↔ Mobil) ---
+    def refresh_firebase_sync_config(self):
+        self.firebase_sync.configure(
+            enabled=bool(self.settings.get("firebase_sync_enabled", False)),
+            email=self.settings.get("firebase_email", ""),
+            uid=self.settings.get("firebase_uid", ""),
+            refresh_token=self.settings.get("firebase_refresh_token", ""),
+        )
+        if self.firebase_sync.is_active:
+            if not self._fb_poll_timer.isActive():
+                self._fb_poll_timer.start()
+            if not self._fb_cmd_timer.isActive():
+                self._fb_cmd_timer.start()
+            self.trigger_firebase_sync_now()
+        else:
+            self._fb_poll_timer.stop()
+            self._fb_cmd_timer.stop()
+            self._fb_push_timer.stop()
+
+    def _schedule_fb_push(self):
+        if getattr(self, "firebase_sync", None) and self.firebase_sync.is_active:
+            self._fb_push_timer.start()
+
+    def _fb_snapshot_playlists(self) -> dict[str, list[dict]]:
+        return {
+            name: [dict(s) for s in songs]
+            for name, songs in self.store.playlists.items()
+        }
+
+    def _fb_push_library_bg(self):
+        if not self.firebase_sync.is_active:
+            return
+        snap = self._fb_snapshot_playlists()
+
+        def worker():
+            try:
+                self.firebase_sync.push_library(snap)
+            except Exception as e:
+                log.warning("Firebase kütüphane gönderimi başarısız: %s", e)
+
+        threading.Thread(target=worker, daemon=True, name="fb-push").start()
+
+    def _fb_periodic_sync_bg(self):
+        if not self.firebase_sync.is_active:
+            return
+        # Şu an çalan şarkı bilgisini ana iş parçacığında anlık kopyala
+        song = getattr(self.playback, "current_song", None)
+        playing = bool(getattr(self.playback, "is_playing", False))
+        pos_ms = 0
+        dur_ms = 0
+        if song and getattr(self.playback, "player", None) is not None:
+            try:
+                pos_ms = max(0, int(self.playback.player.get_time() or 0))
+                dur_ms = max(0, int(self.playback.player.get_length() or 0))
+            except Exception:
+                pass
+        song_snap = dict(song) if isinstance(song, dict) else None
+
+        def worker():
+            try:
+                remote = self.firebase_sync.pull_library()
+                if isinstance(remote, dict):
+                    ts = int(remote.get("updatedAt") or 0)
+                    if remote.get("updatedBy") == "mobile" and ts > self._fb_last_remote_ts:
+                        self._fb_last_remote_ts = ts
+                        self._fbRemoteLibrary.emit(remote)
+                if song_snap and playing:
+                    from mustiefly_qt.services.telegram_cache import extract_track_id
+                    tkey = extract_track_id(song_snap) or ""
+                    self.firebase_sync.push_playback(
+                        title=song_snap.get("title") or "",
+                        artist=song_snap.get("uploader") or "",
+                        track_key=tkey,
+                        playing=playing,
+                        position_ms=pos_ms,
+                        duration_ms=dur_ms,
+                    )
+            except Exception as e:
+                log.warning("Firebase periyodik senkron hatası: %s", e)
+
+        threading.Thread(target=worker, daemon=True, name="fb-poll").start()
+
+    def trigger_firebase_sync_now(self, on_done=None):
+        """Elle veya giriş sonrası çift yönlü senkron (çek → birleştir → gönder)."""
+        if not self.firebase_sync.is_active:
+            if on_done:
+                on_done(False, "Firebase hesabı bağlı değil.")
+            return
+        snap = self._fb_snapshot_playlists()
+
+        def worker():
+            try:
+                remote = self.firebase_sync.pull_library()
+                if isinstance(remote, dict):
+                    ts = int(remote.get("updatedAt") or 0)
+                    self._fb_last_remote_ts = max(self._fb_last_remote_ts, ts)
+                    self._fbRemoteLibrary.emit(remote)
+                ok = self.firebase_sync.push_library(snap)
+                if on_done:
+                    on_done(ok, "Firebase ile senkronize edildi." if ok else "Firebase yazma hatası.")
+            except Exception as e:
+                if on_done:
+                    on_done(False, f"Senkron hatası: {e}")
+
+        threading.Thread(target=worker, daemon=True, name="fb-sync-now").start()
+
+    def _apply_fb_remote_library(self, remote: dict):
+        from mustiefly_qt.services.firebase_sync import merge_remote_library_into_pc
+        ts = int(remote.get("updatedAt") or 0)
+        authoritative = ts > self.firebase_sync._last_pushed_library_ts
+        changed, touched = merge_remote_library_into_pc(
+            self.store.playlists, remote, authoritative_likes=authoritative
+        )
+        if changed:
+            self.store.save()
+            self.store.playlistsChanged.emit()
+            self.statusBar().showMessage(
+                f"🔥 Firebase senkronu: {touched} değişiklik mobilden alındı.", 4000)
+
+    def _fb_poll_command_bg(self):
+        if not self.firebase_sync.is_active:
+            return
+
+        def worker():
+            try:
+                cmd = self.firebase_sync.pull_command()
+                if not isinstance(cmd, dict):
+                    return
+                if cmd.get("target") != "pc" or cmd.get("consumed") is True:
+                    return
+                cid = str(cmd.get("id") or "")
+                if not cid or cid == self._fb_last_cmd_id:
+                    return
+                import time as _t
+                age_ms = int(_t.time() * 1000) - int(cmd.get("createdAt") or 0)
+                if age_ms > 60_000:
+                    return
+                self._fb_last_cmd_id = cid
+                self.firebase_sync.mark_command_consumed(cmd)
+                self._fbRemoteCommand.emit(cmd)
+            except Exception as e:
+                log.warning("Firebase komut kontrol hatası: %s", e)
+
+        threading.Thread(target=worker, daemon=True, name="fb-cmd-poll").start()
+
+    def _execute_fb_remote_command(self, cmd: dict):
+        action = str(cmd.get("action") or "")
+        if action == "toggle":
+            self.playback.toggle_play_pause()
+            self.statusBar().showMessage("📱 Mobil kumanda: Oynat / Duraklat", 2500)
+        elif action == "next":
+            self.playback.play_next()
+            self.statusBar().showMessage("📱 Mobil kumanda: Sonraki şarkı", 2500)
+        elif action == "prev":
+            self.playback.play_previous()
+            self.statusBar().showMessage("📱 Mobil kumanda: Önceki şarkı", 2500)
+        elif action == "seek":
+            pos_ms = int(cmd.get("positionMs") or 0)
+            if getattr(self.playback, "player", None) is not None:
+                try:
+                    self.playback.player.set_time(max(0, pos_ms))
+                except Exception:
+                    pass
+        elif action == "volume":
+            vol = max(0, min(100, int(cmd.get("volume") or 80)))
+            self.playback.set_volume(vol)
+            self.statusBar().showMessage(f"📱 Mobil kumanda: Ses %{vol}", 2500)
+        elif action == "play_track":
+            tkey = str(cmd.get("trackKey") or "")
+            if tkey:
+                from mustiefly_qt.services.telegram_cache import extract_track_id
+                for pl_name, songs in self.store.playlists.items():
+                    for idx, s in enumerate(songs):
+                        if extract_track_id(s) == tkey:
+                            self.playback.play_song(pl_name, idx)
+                            self.statusBar().showMessage(
+                                f"📱 Mobil kumanda: '{s.get('title', '')}' PC'de başlatıldı!", 3500)
+                            QTimer.singleShot(1200, self._fb_periodic_sync_bg)
+                            return
+                self.statusBar().showMessage("📱 Mobil kumanda: Şarkı PC kütüphanesinde bulunamadı.", 3000)
+                return
+        QTimer.singleShot(800, self._fb_periodic_sync_bg)
+
     def closeEvent(self, event):
         # "Tepsiye küçült" açıksa ✕ uygulamayı kapatmaz, tepsiye indirir
         if (self.settings.get("minimize_to_tray") and not self._really_quit
@@ -1730,6 +1975,12 @@ class MainWindow(QMainWindow):
                 QSystemTrayIcon.Information, 2000)
             return
         self._really_quit = True
+        if hasattr(self, "_fb_push_timer"):
+            self._fb_push_timer.stop()
+        if hasattr(self, "_fb_poll_timer"):
+            self._fb_poll_timer.stop()
+        if hasattr(self, "_fb_cmd_timer"):
+            self._fb_cmd_timer.stop()
         if hasattr(self, "_tg_poll_timer"):
             self._tg_poll_timer.stop()
         if hasattr(self, "connect_server") and self.connect_server is not None:

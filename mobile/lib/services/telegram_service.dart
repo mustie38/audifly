@@ -21,8 +21,20 @@ class SyncResult {
 class TelegramService {
   static const String _apiBase = 'https://api.telegram.org';
   static const String _libraryBackupKey = '__audifly_library_backup__';
+  static const int maxPhoneCacheBytes = 1024 * 1024 * 1024; // 1 GB LRU sınır
+  static final RegExp _botTokenRe = RegExp(r'bot[0-9]+:[A-Za-z0-9_-]+');
+
+  /// Hata mesajlarında URL içindeki Telegram Bot Token'ını gizler.
+  static String redact(String s, [String? rawToken]) {
+    var out = s.replaceAll(_botTokenRe, 'bot***');
+    if (rawToken != null && rawToken.trim().isNotEmpty) {
+      out = out.replaceAll(rawToken.trim(), '***');
+    }
+    return out;
+  }
 
   final http.Client _client;
+  final Map<String, Future<File?>> _inFlight = {};
 
   TelegramService({http.Client? client}) : _client = client ?? http.Client();
 
@@ -59,11 +71,11 @@ class TelegramService {
       final title = ((chatJson['result'] as Map?)?['title'] ?? cid).toString();
       return (ok: true, message: 'Bağlantı başarılı! @$botUser → $title');
     } catch (e) {
-      return (ok: false, message: 'Bağlantı hatası: $e');
+      return (ok: false, message: 'Bağlantı hatası: ${redact(e.toString(), token)}');
     }
   }
 
-  Future<String?> _getFileUrl(String token, String fileId) async {
+  Future<String?> getFileUrl(String token, String fileId) async {
     final resp = await _client
         .get(Uri.parse('$_apiBase/bot$token/getFile')
             .replace(queryParameters: {'file_id': fileId}))
@@ -113,7 +125,7 @@ class TelegramService {
         );
       }
 
-      final indexUrl = await _getFileUrl(token, indexFileId);
+      final indexUrl = await getFileUrl(token, indexFileId);
       if (indexUrl == null) {
         return const SyncResult(
             ok: false, message: 'İndeks dosyası Telegram\'dan alınamadı.');
@@ -157,7 +169,7 @@ class TelegramService {
       // 1) PC'den yedeklenmiş çalma listeleri varsa onları yükle ve Telegram file_id ile eşleştir
       if (libBackupFileId != null && libBackupFileId.isNotEmpty) {
         try {
-          final bkpUrl = await _getFileUrl(token, libBackupFileId);
+          final bkpUrl = await getFileUrl(token, libBackupFileId);
           if (bkpUrl != null) {
             final bkpResp = await _client
                 .get(Uri.parse(bkpUrl))
@@ -217,7 +229,9 @@ class TelegramService {
         playlists: playlists,
       );
     } catch (e) {
-      return SyncResult(ok: false, message: 'Senkronizasyon hatası: $e');
+      return SyncResult(
+          ok: false,
+          message: 'Senkronizasyon hatası: ${redact(e.toString(), token)}');
     }
   }
 
@@ -246,14 +260,28 @@ class TelegramService {
   }
 
   /// Şarkıyı önce telefon önbelleğinden, yoksa Telegram'dan indirip yerel dosya olarak döner.
+  /// Aynı şarkı için eşzamanlı çağrılar tek bir indirme Future'ını paylaşır (yarış/bozulma önlenir).
   Future<File?> resolveLocalAudioFile(
       String botToken, AudiflyTrack track) async {
     final existing = await findCachedFile(track.trackId);
     if (existing != null) return existing;
 
+    final inflight = _inFlight[track.trackId];
+    if (inflight != null) return inflight;
+
+    final future = _downloadAudioFile(botToken, track);
+    _inFlight[track.trackId] = future;
+    try {
+      return await future;
+    } finally {
+      _inFlight.remove(track.trackId);
+    }
+  }
+
+  Future<File?> _downloadAudioFile(String botToken, AudiflyTrack track) async {
     final token = botToken.trim();
     if (token.isEmpty) return null;
-    final url = await _getFileUrl(token, track.fileId);
+    final url = await getFileUrl(token, track.fileId);
     if (url == null) return null;
 
     final uriPath = Uri.parse(url).path;
@@ -267,13 +295,14 @@ class TelegramService {
     final dir = await _audioCacheDir();
     final finalFile = File('${dir.path}/${track.trackId}$ext');
     final partFile = File('${finalFile.path}.part');
+    IOSink? sink;
 
     try {
       final req = http.Request('GET', Uri.parse(url));
       final streamed =
           await _client.send(req).timeout(const Duration(seconds: 45));
       if (streamed.statusCode != 200) return null;
-      final sink = partFile.openWrite();
+      sink = partFile.openWrite();
       int total = 0;
       await for (final chunk in streamed.stream) {
         total += chunk.length;
@@ -281,13 +310,20 @@ class TelegramService {
       }
       await sink.flush();
       await sink.close();
+      sink = null;
       if (total < 8192) {
         if (await partFile.exists()) await partFile.delete();
         return null;
       }
       await partFile.rename(finalFile.path);
+      await _trimCacheIfNeeded(keepPath: finalFile.path);
       return finalFile;
     } catch (_) {
+      if (sink != null) {
+        try {
+          await sink.close();
+        } catch (_) {}
+      }
       if (await partFile.exists()) {
         try {
           await partFile.delete();
@@ -308,6 +344,42 @@ class TelegramService {
       }
     }
     return (count: count, bytes: bytes);
+  }
+
+  Future<void> _trimCacheIfNeeded({String? keepPath}) async {
+    try {
+      final dir = await _audioCacheDir();
+      final List<({File file, DateTime modified, int size})> items = [];
+      int total = 0;
+      for (final e in dir.listSync()) {
+        if (e is File && !e.path.endsWith('.part')) {
+          final st = await e.stat();
+          total += st.size;
+          items.add((file: e, modified: st.modified, size: st.size));
+        }
+      }
+      if (total <= maxPhoneCacheBytes) return;
+      items.sort((a, b) => a.modified.compareTo(b.modified));
+      for (final item in items) {
+        if (total <= maxPhoneCacheBytes) break;
+        if (keepPath != null && item.file.path == keepPath) continue;
+        try {
+          await item.file.delete();
+          total -= item.size;
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+
+  Future<bool> deleteCachedFile(String trackId) async {
+    final existing = await findCachedFile(trackId);
+    if (existing == null) return false;
+    try {
+      await existing.delete();
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<({int count, int bytes})> clearCache() async {
