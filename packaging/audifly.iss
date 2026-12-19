@@ -22,7 +22,7 @@
 
 #define MyAppName "Audifly"
 ; Sürüm pyproject.toml ile aynı olmalı; release.yml bunu packaging/set_iss_version.py ile günceller.
-#define MyAppVersion "0.8.1"
+#define MyAppVersion "0.9.0"
 #define MyAppPublisher "Audifly"
 #define MyAppExeName "Audifly.exe"
 #define MyAppURL "https://github.com/mustie38/audifly"
