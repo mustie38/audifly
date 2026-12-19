@@ -200,6 +200,11 @@ DEFAULT_SETTINGS = {
     "hud_overlay_position": "top-right",
     "hud_overlay_only_background": True,
     "language": "tr",                   # arayüz dili ("tr" | "en")
+    "telegram_cache_enabled": False,    # Telegram özel kanal bulut ses önbelleği
+    "telegram_cache_bot_token": "",     # @BotFather bot token'ı (keyring'de saklanır)
+    "telegram_cache_chat_id": "",       # Kanal / sohbet ID'si (örn. -1001234567890)
+    "telegram_cache_auto_upload": True, # 30 sn+ dinlenen şarkıları otomatik yükle
+    "telegram_cache_min_seconds": 30,
 }
 
 

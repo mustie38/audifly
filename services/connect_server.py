@@ -844,14 +844,15 @@ class AudiflyConnectService(QObject):
                     wanted = qs.get("name", [""])[0]
                     with svc._state_lock:
                         if wanted:
-                            songs = list(svc._playlists_cache.get(wanted, []))
-                            self._send_json({"name": wanted, "songs": songs})
+                            payload = {"name": wanted, "songs": list(svc._playlists_cache.get(wanted, []))}
                         else:
-                            summary = [
-                                {"name": name, "count": len(songs)}
-                                for name, songs in svc._playlists_cache.items()
-                            ]
-                            self._send_json({"playlists": summary})
+                            payload = {
+                                "playlists": [
+                                    {"name": name, "count": len(songs)}
+                                    for name, songs in svc._playlists_cache.items()
+                                ]
+                            }
+                    self._send_json(payload)
                     return
 
                 if path == "/api/cover":
@@ -863,7 +864,7 @@ class AudiflyConnectService(QObject):
                         self.send_response(HTTPStatus.NOT_FOUND)
                         self.end_headers()
                         return
-                    self._send_bytes(raw, "image/jpeg", cache_control="public, max-age=60")
+                    self._send_bytes(raw, "image/jpeg", cache_control="no-store")
                     return
 
                 self._send_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)

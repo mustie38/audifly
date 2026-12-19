@@ -52,7 +52,8 @@ def playlist_cover_pixmap(store: PlaylistStore, thumbnails: ThumbnailService | N
             hit = _cache_get(ck)
             if hit is not None:
                 return hit
-            pil_img = Image.open(path).convert("RGB")
+            with Image.open(path) as raw_img:
+                pil_img = raw_img.convert("RGB")
             square = crop_to_square(pil_img).resize((size, size), resample)
             return _cache_put(ck, QPixmap.fromImage(pil_to_qimage(square)))
         except Exception as e:
@@ -106,7 +107,8 @@ def pick_and_save_cover(store: PlaylistStore, name: str, covers_dir: str, parent
     if not path:
         return False
     try:
-        pil_img = Image.open(path).convert("RGB")
+        with Image.open(path) as raw_img:
+            pil_img = raw_img.convert("RGB")
     except Exception as e:
         QMessageBox.critical(parent, "Görsel Açılamadı",
                              f"Seçilen dosya bir görsel olarak açılamadı:\n\n{e}")
@@ -115,9 +117,11 @@ def pick_and_save_cover(store: PlaylistStore, name: str, covers_dir: str, parent
     os.makedirs(covers_dir, exist_ok=True)
     import hashlib
     dest_path = os.path.join(covers_dir, f"{hashlib.md5(name.encode('utf-8')).hexdigest()}.jpg")
+    tmp_path = dest_path + ".tmp"
     try:
         square = crop_to_square(pil_img).resize((300, 300), Image.Resampling.LANCZOS)
-        square.save(dest_path, "JPEG", quality=90)
+        square.save(tmp_path, "JPEG", quality=90)
+        os.replace(tmp_path, dest_path)
     except Exception as e:
         QMessageBox.critical(parent, "Kaydedilemedi",
                              f"Kapak resmi kaydedilirken hata oluştu:\n\n{e}")

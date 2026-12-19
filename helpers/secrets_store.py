@@ -10,7 +10,10 @@ from mustiefly_qt.helpers.logging_setup import get_logger
 log = get_logger(__name__)
 SERVICE_NAME = "Audifly"
 LEGACY_SERVICE_NAME = "Mustiefly"   # eski sürümde kaydedilmiş gizli değerler okunabilsin
-SECRET_SETTING_KEYS = ("spotify_client_secret", "spotify_refresh_token", "spotify_access_token")
+SECRET_SETTING_KEYS = (
+    "spotify_client_secret", "spotify_refresh_token", "spotify_access_token",
+    "telegram_cache_bot_token",
+)
 
 try:
     import keyring

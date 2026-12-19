@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from dataclasses import replace
 
 from PySide6.QtCore import Qt, QPropertyAnimation, QTimer, QUrl, Signal
@@ -70,6 +71,8 @@ from mustiefly_qt.helpers.logging_setup import get_logger
 log = get_logger(__name__)
 class MainWindow(QMainWindow):
     updateNotice = Signal(str)  # arka plandaki yt-dlp güncelleme kontrolünden
+    _tgIncomingSong = Signal(dict)  # Telegram grubuna atılan YouTube linkinden gelen şarkı
+    _tgIncomingPlaylist = Signal(str, list)  # Telegram grubuna atılan YouTube çalma listesi
 
     def __init__(self, username: str, paths: AppPaths, settings: dict):
         super().__init__()
@@ -195,9 +198,23 @@ class MainWindow(QMainWindow):
         # Ayarlar artık ayrı bir pencere değil — içerik yığınına eklenen
         # bir sayfa. Geri/İptal ve Kaydet önceki sayfaya döner.
         self.settings_view = SettingsView(self.paths, self.settings, self,
-                                          store=self.store, thumbnails=self.thumbnails)
+                                          store=self.store, thumbnails=self.thumbnails,
+                                          telegram_cache=self.playback.telegram_cache)
         self.settings_view.backRequested.connect(self._close_settings_view)
         self.settings_view.saved.connect(self._on_settings_saved)
+        self.settings_view.tgSyncDone.connect(
+            lambda ok, _m: self.playback.telegramCacheChanged.emit() if ok else None)
+        self._tgIncomingSong.connect(self._on_tg_incoming_song)
+        self._tgIncomingPlaylist.connect(self._on_tg_incoming_playlist)
+        self._tg_poll_busy = False
+        self._tg_poll_timer = QTimer(self)
+        self._tg_poll_timer.setInterval(20_000)
+        self._tg_poll_timer.timeout.connect(self._poll_telegram_incoming_links)
+        self._tg_poll_timer.start()
+        if self.playback.telegram_cache.is_configured():
+            threading.Thread(target=self._startup_telegram_sync, daemon=True).start()
+            # Uygulama kapalıyken dışarıdan atılan Telegram isteklerini açılışta hemen (1.5 sn) aktar
+            QTimer.singleShot(1500, self._poll_telegram_incoming_links)
         self._pre_settings_index = 0
 
         self.artist_view = ArtistDetailView(self.store, self.playback, self.thumbnails, parent=self)
@@ -254,6 +271,7 @@ class MainWindow(QMainWindow):
         self.sidebar.lyricsRequested.connect(self._toggle_lyrics_window)
         self.sidebar.miniPlayerRequested.connect(self._toggle_desktop_widget)
         self.sidebar.reportRequested.connect(self.open_diagnostics_dialog)
+        self.sidebar.telegramBackupRequested.connect(self._backup_playlist_to_telegram)
 
         self.top_bar.settingsRequested.connect(self._open_settings_dialog)
         self.top_bar.equalizerRequested.connect(self._toggle_equalizer_window)
@@ -531,6 +549,8 @@ class MainWindow(QMainWindow):
     def _quit_app(self):
         """Tepsi menüsündeki 'Çıkış' — minimize_to_tray açıkken bile gerçekten kapatır."""
         self._really_quit = True
+        if hasattr(self, "_tg_poll_timer"):
+            self._tg_poll_timer.stop()
         self.close()
 
     # --- Masaüstü Şeffaf Widget Modu: açıkken ana pencere gizlenir ---
@@ -1275,6 +1295,179 @@ class MainWindow(QMainWindow):
             self._revert_unsaved_settings_preview()
         self.view_stack.setCurrentIndex(self._pre_settings_index)
 
+    def _startup_telegram_sync(self):
+        """Açılışta başka PC'den yüklenmiş yeni şarkıları sessizce senkronize eder."""
+        try:
+            before = self.playback.telegram_cache.cached_count()
+            ok, _ = self.playback.telegram_cache.sync_index_from_telegram()
+            if ok and self.playback.telegram_cache.cached_count() > before:
+                self.playback.telegramCacheChanged.emit()
+        except Exception:
+            pass
+
+    def _poll_telegram_incoming_links(self):
+        """Gruba telefondan atılan yeni YouTube şarkı/playlist linklerini 20 sn'de bir tarar."""
+        tg = self.playback.telegram_cache
+        if self._tg_poll_busy or not tg.is_configured():
+            return
+        self._tg_poll_busy = True
+
+        def worker():
+            try:
+                urls = tg.poll_incoming_youtube_urls()
+                if not urls:
+                    return
+                if len(urls) > 1:
+                    self.playback.statusMessage.emit(
+                        f"📲 Telegram'dan bekleyen {len(urls)} istek alındı, aktarılıyor…", "info")
+                import yt_dlp
+                from mustiefly_qt.helpers.constants import yt_dlp_base_opts
+                from mustiefly_qt.services.telegram_cache import is_youtube_playlist_url
+                single_opts = yt_dlp_base_opts(quiet=True, noplaylist=True)
+                pl_opts = yt_dlp_base_opts(quiet=True, noplaylist=False, extract_flat="in_playlist")
+                for url in urls:
+                    try:
+                        if is_youtube_playlist_url(url):
+                            with yt_dlp.YoutubeDL(pl_opts) as ydl:
+                                info = ydl.extract_info(url, download=False)
+                            if not isinstance(info, dict):
+                                continue
+                            pl_title = (info.get("title") or "Telegram Listesi").strip()[:60]
+                            raw_entries = info.get("entries") or []
+                            songs = []
+                            for e in raw_entries:
+                                if not isinstance(e, dict):
+                                    continue
+                                vid = e.get("id")
+                                e_url = e.get("webpage_url") or e.get("url")
+                                if e_url and not str(e_url).startswith("http"):
+                                    e_url = f"https://www.youtube.com/watch?v={e_url}"
+                                elif not e_url and vid:
+                                    e_url = f"https://www.youtube.com/watch?v={vid}"
+                                if not e_url:
+                                    continue
+                                thumb = e.get("thumbnail")
+                                if not thumb and isinstance(e.get("thumbnails"), list) and e["thumbnails"]:
+                                    thumb = e["thumbnails"][-1].get("url")
+                                songs.append({
+                                    "title": e.get("title") or "Bilinmeyen Şarkı",
+                                    "webpage_url": e_url,
+                                    "duration": int(e.get("duration") or 0),
+                                    "uploader": e.get("uploader") or e.get("channel") or "Bilinmeyen Sanatçı",
+                                    "thumbnail": thumb,
+                                })
+                            if songs:
+                                self._tgIncomingPlaylist.emit(pl_title, songs)
+                        else:
+                            with yt_dlp.YoutubeDL(single_opts) as ydl:
+                                info = ydl.extract_info(url, download=False)
+                            if not isinstance(info, dict):
+                                continue
+                            song = {
+                                "title": info.get("title") or "Bilinmeyen Şarkı",
+                                "webpage_url": info.get("webpage_url") or url,
+                                "duration": int(info.get("duration") or 0),
+                                "uploader": info.get("uploader") or info.get("channel") or "Bilinmeyen Sanatçı",
+                                "thumbnail": info.get("thumbnail"),
+                            }
+                            self._tgIncomingSong.emit(song)
+                    except Exception as e:
+                        log.warning("Telegram'dan gelen YouTube linki çözülemedi (%s): %s", url, e)
+            finally:
+                self._tg_poll_busy = False
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_tg_incoming_song(self, song: dict):
+        pl = self.store.active_playlist
+        existing = self.store.playlists.get(pl) or []
+        url = song.get("webpage_url")
+        title = song.get("title") or "Şarkı"
+        already = any(s.get("webpage_url") == url for s in existing)
+        if not already:
+            self.store.add_song(pl, song)
+        tg = self.playback.telegram_cache
+        queued = tg.enqueue_upload(song, on_uploaded=self.playback._on_cloud_uploaded, force=True)
+        if already and not queued:
+            self._on_status_message(f"📲 Telegram linki zaten '{pl}' listesinde ve bulutta var: {title}", "info")
+            return
+        if already:
+            self._on_status_message(f"✈️ '{title}' zaten listede — Telegram'a yükleniyor…", "info")
+        else:
+            self._on_status_message(f"📲 Telegram'dan '{pl}' listesine eklendi ve yükleniyor: {title}", "success")
+        threading.Thread(
+            target=tg.notify_chat,
+            args=(f"✅ Audifly '{pl}' listesine eklendi, ses dosyası hazırlanıyor: {title}",),
+            daemon=True,
+        ).start()
+
+    def _on_tg_incoming_playlist(self, playlist_title: str, songs: list):
+        pl_name = playlist_title or "Telegram Listesi"
+        if pl_name not in self.store.playlists:
+            ok, _err = self.store.create_playlist(pl_name)
+            if not ok:
+                pl_name = self.store.active_playlist
+        existing_urls = {s.get("webpage_url") for s in (self.store.playlists.get(pl_name) or [])}
+        added = 0
+        for s in songs:
+            if s.get("webpage_url") not in existing_urls:
+                self.store.add_song(pl_name, s)
+                existing_urls.add(s.get("webpage_url"))
+                added += 1
+        tg = self.playback.telegram_cache
+        target_songs = list(self.store.playlists.get(pl_name) or [])
+        queued = tg.enqueue_playlist(
+            target_songs,
+            on_uploaded=self.playback._on_cloud_uploaded,
+            on_progress=lambda i, tot, _ok, s: self.playback.statusMessage.emit(
+                f"✈️ '{pl_name}' Telegram'a yükleniyor ({i}/{tot}): {s.get('title', '')}", "info"),
+            on_done=lambda ok_cnt, tot: (
+                self.playback.statusMessage.emit(
+                    f"✈️ '{pl_name}' tamamlandı ({ok_cnt}/{tot} şarkı Telegram'a yüklendi).", "success"),
+                threading.Thread(
+                    target=tg.notify_chat,
+                    args=(f"🎉 '{pl_name}' tamamlandı ({ok_cnt}/{tot} şarkı Telegram'a yüklendi).",),
+                    daemon=True,
+                ).start(),
+            ),
+        )
+        self._on_status_message(
+            f"📲 '{pl_name}' listesi eklendi ({added} yeni şarkı, {queued} şarkı Telegram'a yükleniyor…)",
+            "success",
+        )
+        threading.Thread(
+            target=tg.notify_chat,
+            args=(f"📋 '{pl_name}' Audifly'a eklendi ({len(songs)} şarkı) — {queued} şarkı Telegram'a yükleniyor…",),
+            daemon=True,
+        ).start()
+
+    def _backup_playlist_to_telegram(self, playlist_name: str):
+        tg = self.playback.telegram_cache
+        if not tg.is_configured():
+            QMessageBox.information(
+                self, "Telegram Önbelleği",
+                "Önce Ayarlar → Depolama → ✈️ Telegram Bulut Ses Önbelleği bölümünden "
+                "Bot Token ve Kanal / Chat ID bilgilerini kaydedip etkinleştir.")
+            return
+        songs = list(self.store.playlists.get(playlist_name) or [])
+        if not songs:
+            self._on_status_message(f"'{playlist_name}' listesi boş.", "info")
+            return
+        queued = tg.enqueue_playlist(
+            songs,
+            on_uploaded=self.playback._on_cloud_uploaded,
+            on_progress=lambda i, tot, _ok, s: self.playback.statusMessage.emit(
+                f"✈️ Telegram'a yedekleniyor ({i}/{tot}): {s.get('title', '')}", "info"),
+            on_done=lambda ok, tot: self.playback.statusMessage.emit(
+                f"✈️ '{playlist_name}' yedeklemesi bitti ({ok}/{tot} şarkı yüklendi).", "info"),
+        )
+        if queued == 0:
+            self._on_status_message(
+                f"✈️ '{playlist_name}' listesindeki tüm şarkılar zaten Telegram'da kayıtlı.", "info")
+        else:
+            self._on_status_message(
+                f"✈️ '{playlist_name}' için {queued} şarkı Telegram'a yüklenmek üzere sıraya alındı.", "info")
+
     def _on_settings_saved(self):
         """'Kaydet' — eski modal diyalogda exec() sonrası yapılan aynı
         canlı-uygulama mantığı, artık kaydetme sinyaline bağlı."""
@@ -1537,6 +1730,8 @@ class MainWindow(QMainWindow):
                 QSystemTrayIcon.Information, 2000)
             return
         self._really_quit = True
+        if hasattr(self, "_tg_poll_timer"):
+            self._tg_poll_timer.stop()
         if hasattr(self, "connect_server") and self.connect_server is not None:
             self.connect_server.stop()
         self.listen.shutdown()

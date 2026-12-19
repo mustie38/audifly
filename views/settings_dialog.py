@@ -149,6 +149,10 @@ class SettingsView(QWidget):
     updateDone = Signal(bool, str)
     spotifyStatus = Signal(str)
     spotifyDone = Signal(bool, str)
+    tgTestDone = Signal(bool, str)
+    tgSyncDone = Signal(bool, str)
+    tgLibBackupDone = Signal(bool, str)
+    tgLibRestoreReady = Signal(bool, str)
 
     # Kaydet / geri dön — MainWindow bu sinyallere göre view_stack'i değiştirir
     saved = Signal()
@@ -165,12 +169,13 @@ class SettingsView(QWidget):
     )
 
     def __init__(self, paths: AppPaths, settings: dict, parent=None, store=None,
-                 thumbnails=None):
+                 thumbnails=None, telegram_cache=None):
         super().__init__(parent)
         self.paths = paths
         self.settings = settings
         self.store = store
         self._thumb_service = thumbnails
+        self._telegram_cache = telegram_cache
         self._theme = THEMES.get(settings.get("theme"), THEMES[DEFAULT_THEME_KEY])
         self._searchable_rows: list[tuple[str, str, QWidget]] = []  # (cat_key, text_lower, row_widget)
         self._scroll_pages: list[tuple[QScrollArea, QWidget]] = []
@@ -306,6 +311,10 @@ class SettingsView(QWidget):
         self.updateDone.connect(self._on_update_done)
         self.spotifyStatus.connect(self.spotify_status_label.setText)
         self.spotifyDone.connect(self._on_spotify_done)
+        self.tgTestDone.connect(self._on_tg_test_done)
+        self.tgSyncDone.connect(self._on_tg_sync_done)
+        self.tgLibBackupDone.connect(self._on_tg_lib_backup_done)
+        self.tgLibRestoreReady.connect(self._on_tg_lib_restore_ready)
 
         self._select_category("general")
 
@@ -704,7 +713,91 @@ class SettingsView(QWidget):
             "Otomatik yedekleme", self.backup_check,
             "Bozuk dosyaya karşı playlist verisinin 3 kopyasını tutar."))
 
-        return self._scroll_page(cache_card, backup_card)
+        tg_card = self._card("✈️ Telegram Bulut Ses Önbelleği (Ücretsiz & Kartsız)")
+        tg_note = QLabel(
+            "Dinlediğin şarkılar otomatik olarak kendi gizli Telegram kanalına yüklenir; "
+            "sonraki dinleyişlerde YouTube beklemeden doğrudan Telegram'dan çalar "
+            "(ücretsiz, kart gerekmez, tek dosya üst sınırı 20 MB).")
+        tg_note.setObjectName("Muted")
+        tg_note.setWordWrap(True)
+        tg_card.layout().addWidget(tg_note)
+        tg_card.layout().addSpacing(6)
+
+        self.tg_enabled_check = self._toggle(self.settings.get("telegram_cache_enabled", False))
+        tg_card.layout().addWidget(self._row(
+            "Telegram bulut önbelleğini etkinleştir", self.tg_enabled_check,
+            "Çalmadan önce Telegram önbelleğinde kayıtlı şarkı varsa doğrudan oradan akıtır."))
+
+        self.tg_auto_upload_check = self._toggle(self.settings.get("telegram_cache_auto_upload", True))
+        tg_card.layout().addWidget(self._row(
+            "Dinlenen şarkıları otomatik yükle", self.tg_auto_upload_check,
+            "Aşağıdaki süre kadar dinlenen şarkıları arka planda gizli kanalına yükler."))
+
+        self.tg_min_sec_spin = QSpinBox()
+        self.tg_min_sec_spin.setRange(5, 300)
+        self.tg_min_sec_spin.setSuffix(" sn")
+        self.tg_min_sec_spin.setValue(int(self.settings.get("telegram_cache_min_seconds", 30)))
+        tg_card.layout().addWidget(self._row(
+            "Otomatik yükleme eşiği", self.tg_min_sec_spin,
+            "Atlanan şarkıların gereksiz yüklenmemesi için gereken minimum dinleme süresi."))
+
+        tg_form = QFormLayout()
+        tg_form.setSpacing(8)
+        self.tg_token_edit = QLineEdit(self.settings.get("telegram_cache_bot_token", ""))
+        self.tg_token_edit.setEchoMode(QLineEdit.Password)
+        self.tg_token_edit.setPlaceholderText("123456789:AAH... (@BotFather'dan alınır)")
+        tg_form.addRow("Bot Token:", self.tg_token_edit)
+
+        self.tg_chat_id_edit = QLineEdit(self.settings.get("telegram_cache_chat_id", ""))
+        self.tg_chat_id_edit.setPlaceholderText("-1001234567890 (gizli kanal ID'si)")
+        tg_form.addRow("Kanal / Chat ID:", self.tg_chat_id_edit)
+        tg_card.layout().addSpacing(4)
+        tg_card.layout().addLayout(tg_form)
+
+        self.tg_stats_label = QLabel("Telegram önbelleği: 0 şarkı (0 B)")
+        self.tg_stats_label.setObjectName("Muted")
+        self.tg_stats_label.setWordWrap(True)
+        tg_card.layout().addWidget(self.tg_stats_label)
+
+        self.tg_clear_local_btn = QPushButton("🧹  Yerel Telegram akış önbelleğini temizle")
+        self.tg_clear_local_btn.setObjectName("Secondary")
+        self.tg_clear_local_btn.setCursor(Qt.PointingHandCursor)
+        self.tg_clear_local_btn.clicked.connect(self._clear_tg_local_cache)
+        tg_card.layout().addWidget(self.tg_clear_local_btn)
+        tg_card.layout().addSpacing(6)
+
+        self.tg_test_btn = QPushButton("🔌  Bağlantıyı Test Et")
+        self.tg_test_btn.setObjectName("Secondary")
+        self.tg_test_btn.setCursor(Qt.PointingHandCursor)
+        self.tg_test_btn.clicked.connect(self._test_telegram_cache)
+        self.tg_sync_btn = QPushButton("🔄  İndeksi Senkronize Et")
+        self.tg_sync_btn.setObjectName("Secondary")
+        self.tg_sync_btn.setCursor(Qt.PointingHandCursor)
+        self.tg_sync_btn.clicked.connect(self._sync_telegram_cache)
+
+        self.tg_lib_backup_btn = QPushButton("☁️  Listeleri Yedekle")
+        self.tg_lib_backup_btn.setObjectName("Secondary")
+        self.tg_lib_backup_btn.setCursor(Qt.PointingHandCursor)
+        self.tg_lib_backup_btn.clicked.connect(self._backup_library_to_telegram)
+        self.tg_lib_restore_btn = QPushButton("📥  Listeleri Geri Yükle")
+        self.tg_lib_restore_btn.setObjectName("Secondary")
+        self.tg_lib_restore_btn.setCursor(Qt.PointingHandCursor)
+        self.tg_lib_restore_btn.clicked.connect(self._restore_library_from_telegram)
+
+        self.tg_status_label = QLabel("")
+        self.tg_status_label.setObjectName("Muted")
+        self.tg_status_label.setWordWrap(True)
+        tg_card.layout().addWidget(self._row(
+            "Bağlantı & İndeks",
+            self._hbox(self.tg_test_btn, self.tg_sync_btn),
+            "Yeni PC veya format sonrası gruptaki sabitlenmiş indeksi tek tıkla geri yükleyebilirsin."))
+        tg_card.layout().addWidget(self._row(
+            "Kütüphane Yedeği",
+            self._hbox(self.tg_lib_backup_btn, self.tg_lib_restore_btn),
+            "Tüm çalma listelerini ve beğenilerini Telegram'a yedekle veya geri yükle."))
+        tg_card.layout().addWidget(self.tg_status_label)
+
+        return self._scroll_page(cache_card, tg_card, backup_card)
 
     def _build_integrations_page(self) -> QWidget:
         spotify_card = self._card("Spotify İçe Aktarma")
@@ -879,6 +972,12 @@ class SettingsView(QWidget):
         self.spotify_id_edit.setText(self.settings.get("spotify_client_id", ""))
         self.spotify_secret_edit.setText(self.settings.get("spotify_client_secret", ""))
         self.discord_edit.setText(self.settings.get("discord_client_id", ""))
+        self.tg_enabled_check.setChecked(bool(self.settings.get("telegram_cache_enabled", False)))
+        self.tg_auto_upload_check.setChecked(bool(self.settings.get("telegram_cache_auto_upload", True)))
+        self.tg_min_sec_spin.setValue(int(self.settings.get("telegram_cache_min_seconds", 30)))
+        self.tg_token_edit.setText(self.settings.get("telegram_cache_bot_token", ""))
+        self.tg_chat_id_edit.setText(self.settings.get("telegram_cache_chat_id", ""))
+        self._refresh_tg_stats_label()
         translate_widget(self)
 
     # --- Tema & dil anında önizleme -----------------------------------
@@ -1118,6 +1217,134 @@ class SettingsView(QWidget):
             parent._reset_accent()
         self.saved.emit()
 
+    def _test_telegram_cache(self):
+        from mustiefly_qt.services.telegram_cache import check_telegram_connection
+
+        token = self.tg_token_edit.text().strip()
+        chat_id = self.tg_chat_id_edit.text().strip()
+
+        self.tg_test_btn.setEnabled(False)
+        self.tg_status_label.setText("⏳ Telegram bağlantısı test ediliyor…")
+
+        def worker():
+            ok, msg = check_telegram_connection(token, chat_id)
+            self.tgTestDone.emit(ok, msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _refresh_tg_stats_label(self):
+        if self._telegram_cache is not None:
+            cnt, sz = self._telegram_cache.stats()
+            lcnt, lsz = self._telegram_cache.local_stream_cache_stats()
+            self.tg_stats_label.setText(
+                f"Telegram bulut: {cnt} şarkı ({_human_size(sz)}) • "
+                f"Yerel akış önbelleği: {lcnt} dosya ({_human_size(lsz)})"
+            )
+            self.tg_clear_local_btn.setEnabled(lcnt > 0)
+        else:
+            self.tg_stats_label.setText("Telegram önbelleği: —")
+            self.tg_clear_local_btn.setEnabled(False)
+
+    def _clear_tg_local_cache(self):
+        if self._telegram_cache is None:
+            return
+        cnt, sz = self._telegram_cache.clear_local_stream_cache()
+        self._refresh_tg_stats_label()
+        self.tg_status_label.setText(
+            f"🟢 Yerel akış önbelleği temizlendi ({cnt} dosya, {_human_size(sz)} boşaltıldı; "
+            "Telegram'daki bulut kopyaları korunur)."
+        )
+
+    def _backup_library_to_telegram(self):
+        if self._telegram_cache is None or self.store is None:
+            return
+        self.settings["telegram_cache_bot_token"] = self.tg_token_edit.text().strip()
+        self.settings["telegram_cache_chat_id"] = self.tg_chat_id_edit.text().strip()
+        self.tg_lib_backup_btn.setEnabled(False)
+        self.tg_status_label.setText("⏳ Çalma listeleri Telegram'a yedekleniyor…")
+
+        def worker():
+            ok, msg = self._telegram_cache.backup_library_to_telegram(self.store, self.settings)
+            self.tgLibBackupDone.emit(ok, msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_tg_lib_backup_done(self, ok: bool, message: str):
+        self.tg_lib_backup_btn.setEnabled(True)
+        self.tg_status_label.setText(("🟢 " if ok else "🔴 ") + message)
+
+    def _restore_library_from_telegram(self):
+        if self._telegram_cache is None or self.store is None:
+            return
+        answer = QMessageBox.question(
+            self,
+            "Telegram'dan Geri Yükle",
+            "Telegram'daki son kütüphane yedeği indirilip mevcut çalma listelerinin üzerine yazılacak. Devam edilsin mi?",
+        )
+        if answer != QMessageBox.Yes:
+            return
+        self.settings["telegram_cache_bot_token"] = self.tg_token_edit.text().strip()
+        self.settings["telegram_cache_chat_id"] = self.tg_chat_id_edit.text().strip()
+        self.tg_lib_restore_btn.setEnabled(False)
+        self.tg_status_label.setText("⏳ Kütüphane yedeği Telegram'dan indiriliyor…")
+
+        def worker():
+            ok, path_or_err = self._telegram_cache.download_library_backup_from_telegram()
+            self.tgLibRestoreReady.emit(ok, path_or_err)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_tg_lib_restore_ready(self, ok: bool, path_or_err: str):
+        self.tg_lib_restore_btn.setEnabled(True)
+        if not ok:
+            self.tg_status_label.setText("🔴 " + path_or_err)
+            return
+        from mustiefly_qt.helpers.backup import import_library
+        try:
+            count, err = import_library(self.store, path_or_err, settings=self.settings)
+        finally:
+            if os.path.exists(path_or_err):
+                try:
+                    os.remove(path_or_err)
+                except OSError:
+                    pass
+        if err:
+            self.tg_status_label.setText("🔴 " + err)
+            return
+        self._refresh_tg_stats_label()
+        self.tg_status_label.setText(f"🟢 Kütüphane geri yüklendi ({count} şarkı)!")
+        parent = self.window()
+        if parent is not None and hasattr(parent, "_on_backup_settings_restored"):
+            parent._on_backup_settings_restored()
+
+    def _on_tg_test_done(self, ok: bool, message: str):
+        self.tg_test_btn.setEnabled(True)
+        if ok and not self.tg_enabled_check.isChecked():
+            self.tg_enabled_check.setChecked(True)
+        prefix = "🟢 " if ok else "🔴 "
+        self.tg_status_label.setText(prefix + message)
+
+    def _sync_telegram_cache(self):
+        if self._telegram_cache is None:
+            return
+        self.settings["telegram_cache_bot_token"] = self.tg_token_edit.text().strip()
+        self.settings["telegram_cache_chat_id"] = self.tg_chat_id_edit.text().strip()
+        self.tg_sync_btn.setEnabled(False)
+        self.tg_status_label.setText("⏳ Telegram'dan indeks senkronize ediliyor…")
+
+        def worker():
+            ok, msg = self._telegram_cache.sync_index_from_telegram()
+            self.tgSyncDone.emit(ok, msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_tg_sync_done(self, ok: bool, message: str):
+        self.tg_sync_btn.setEnabled(True)
+        if ok:
+            self._refresh_tg_stats_label()
+        prefix = "🟢 " if ok else "🔴 "
+        self.tg_status_label.setText(prefix + message)
+
     def _save_settings_file(self):
         from mustiefly_qt.auth.service import save_settings_for
         save_settings_for(self.paths, self.settings)
@@ -1153,6 +1380,11 @@ class SettingsView(QWidget):
         self.settings["spotify_client_id"] = self.spotify_id_edit.text().strip()
         self.settings["spotify_client_secret"] = self.spotify_secret_edit.text().strip()
         self.settings["discord_client_id"] = self.discord_edit.text().strip()
+        self.settings["telegram_cache_enabled"] = self.tg_enabled_check.isChecked()
+        self.settings["telegram_cache_auto_upload"] = self.tg_auto_upload_check.isChecked()
+        self.settings["telegram_cache_min_seconds"] = self.tg_min_sec_spin.value()
+        self.settings["telegram_cache_bot_token"] = self.tg_token_edit.text().strip()
+        self.settings["telegram_cache_chat_id"] = self.tg_chat_id_edit.text().strip()
 
         if self.settings["global_media_keys"] and not KEYBOARD_AVAILABLE:
             QMessageBox.warning(

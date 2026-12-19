@@ -35,6 +35,8 @@ class DiscordRPCService(QObject):
         self._rpc_lock = threading.Lock()
         self._presence_pending: dict | None = None
         self._presence_worker_running = False
+        self._last_connect_attempt = 0.0
+        self._connecting = False
 
         # Sinyalleri bağlıyoruz
         self.playback.songStarted.connect(self._on_song_started)
@@ -50,6 +52,8 @@ class DiscordRPCService(QObject):
     def _connect(self):
         if self._closed or Presence is None or not self.client_id:
             return
+        self._connecting = True
+        self._last_connect_attempt = time.monotonic()
         try:
             rpc = Presence(self.client_id)
             rpc.connect()
@@ -66,8 +70,10 @@ class DiscordRPCService(QObject):
             if self.current_song is not None:
                 self._update_presence()
         except Exception as e:
-            log.error("%s %s", "Discord RPC bağlanamadı (Discord kapalı olabilir):", e)
+            log.warning("%s %s", "Discord RPC bağlanamadı (Discord kapalı olabilir):", e)
             self.is_connected = False
+        finally:
+            self._connecting = False
 
     def _on_song_started(self, playlist_name, index, song, is_offline):
         self.current_song = song
@@ -91,7 +97,13 @@ class DiscordRPCService(QObject):
         self._update_presence()
 
     def _update_presence(self):
-        if not self.is_connected or not self.rpc or not self.current_song:
+        if self._closed or not self.current_song:
+            return
+        if not self.is_connected or not self.rpc:
+            # Discord sonradan açıldıysa/yeniden başladıysa en fazla 60 sn'de bir yeniden bağlan
+            if (Presence is not None and self.client_id and not self._connecting
+                    and (time.monotonic() - self._last_connect_attempt) >= 60.0):
+                threading.Thread(target=self._connect, daemon=True).start()
             return
 
         raw_title = self.current_song.get("title", "Bilinmeyen Şarkı")
@@ -137,7 +149,15 @@ class DiscordRPCService(QObject):
                         continue
                     self.rpc.update(**payload)
             except Exception as e:
-                log.error("%s %s", "Discord RPC güncellenemedi:", e)
+                log.warning("Discord RPC bağlantısı koptu (yeniden denenecek): %s", e)
+                with self._rpc_lock:
+                    dead, self.rpc = self.rpc, None
+                    self.is_connected = False
+                if dead is not None:
+                    try:
+                        dead.close()
+                    except Exception:
+                        pass
 
     def close(self):
         self._closed = True

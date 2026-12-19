@@ -21,6 +21,7 @@ from mustiefly_qt.helpers.constants import (
     AppPaths, needs_stream_resolve, offline_path_for, resolve_stream_url, yt_dlp_base_opts,
 )
 from mustiefly_qt.helpers.lyrics import parse_track_and_artist
+from mustiefly_qt.services.telegram_cache import TelegramCacheService
 from mustiefly_qt.services.history_store import HistoryStore
 from mustiefly_qt.services.playlist_store import PlaylistStore
 from mustiefly_qt.helpers.logging_setup import get_logger
@@ -104,6 +105,7 @@ class PlaybackEngine(QObject):
     soundModeChanged = Signal(str)                     # Aktif ses efekt modu (normal/slowed/speed_up/nightcore/bass_boost/night_mode)
     # YouTube çıkarımı bozuk görünüyor (yt-dlp güncellemesi gerekebilir) — hata metni
     extractionFailed = Signal(str)
+    telegramCacheChanged = Signal()
     # Crossfade iç sinyalleri: worker thread'den GUI'ye güvenli geçiş
     _xfadeResolved = Signal(int, object, str, int, str, bool)       # playlist, index, url, is_offline
     _xfadeFailed = Signal(int)
@@ -196,6 +198,7 @@ class PlaybackEngine(QObject):
         self.store.queueChanged.connect(self._schedule_preload)
         # Dinleme geçmişi: gerçekten dinlenen süre tick döngüsünde biriktirilir
         self.history = HistoryStore(paths.dir)
+        self.telegram_cache = TelegramCacheService(paths.dir, settings)
         self._listen: dict | None = None
         self._volume_scale = 1.0
         self._shuffle_plan = None  # (liste, şimdiki index, uzunluk, seçilen sıradaki)
@@ -454,6 +457,24 @@ class PlaybackEngine(QObject):
             self.next_song_preloaded = pending[0].get("webpage_url")
             threading.Thread(target=self._preload_worker, args=(pending,), daemon=True).start()
 
+    def _resolve_song_stream(self, song: dict) -> tuple[str, bool]:
+        """Önce yerel/önbellek, sonra Telegram bulut önbelleği, en son YouTube (yt-dlp) çözer."""
+        skip_cloud = bool(song.pop("_skip_cloud_once", False))
+        if not skip_cloud and needs_stream_resolve(song):
+            tg_path = self.telegram_cache.resolve_local_file(song)
+            if tg_path:
+                song["_from_cloud_cache"] = True
+                song.pop("http_user_agent", None)
+                return tg_path, True
+        song.pop("_from_cloud_cache", None)
+        return resolve_stream_url(song)
+
+    def _on_cloud_uploaded(self, song: dict, _key: str, _size: int):
+        if not self._closed:
+            title = song.get("title") or "Şarkı"
+            self.statusMessage.emit(f"✈️ Telegram bulut önbelleğine yüklendi: {title}", "info")
+            self.telegramCacheChanged.emit()
+
     def _preload_worker(self, songs: list[dict]):
         try:
             for song in songs:
@@ -463,7 +484,7 @@ class PlaybackEngine(QObject):
                     if not needs_stream_resolve(song):
                         break   # bu arada çalınıp çözülmüş olabilir
                     try:
-                        resolve_stream_url(song)
+                        self._resolve_song_stream(song)
                         break
                     except Exception as e:
                         permanent = _is_permanent_error(e)
@@ -510,7 +531,7 @@ class PlaybackEngine(QObject):
         url = is_offline = None
         for attempt in range(PLAY_ATTEMPTS):
             try:
-                url, is_offline = resolve_stream_url(song)
+                url, is_offline = self._resolve_song_stream(song)
                 break
             except Exception as e:
                 log.error("Stream çözümleme hatası (deneme %d/%d): %s", attempt + 1, PLAY_ATTEMPTS, e)
@@ -687,13 +708,22 @@ class PlaybackEngine(QObject):
         pl, idx, song = self.playing_playlist, self.current_index, self._current_song_ref
         if pl is None or idx < 0:
             return
-        if song is not None and song.get("stream_url") and self._error_retry_song is not song:
-            self._error_retry_song = song
-            song.pop("stream_url", None)
-            song.pop("resolved_at", None)
-            log.warning("Stream hata verdi, link yenilenip tekrar deneniyor.")
-            self.play_song_at_index(pl, idx, auto=self._play_is_auto)
-            return
+        if song is not None and self._error_retry_song is not song:
+            if song.get("_from_cloud_cache"):
+                self._error_retry_song = song
+                self.telegram_cache.invalidate_local_file(song)
+                song.pop("_from_cloud_cache", None)
+                song["_skip_cloud_once"] = True
+                log.warning("Telegram önbellek dosyası açılamadı, YouTube'dan tekrar deneniyor.")
+                self.play_song_at_index(pl, idx, auto=self._play_is_auto)
+                return
+            if song.get("stream_url"):
+                self._error_retry_song = song
+                song.pop("stream_url", None)
+                song.pop("resolved_at", None)
+                log.warning("Stream hata verdi, link yenilenip tekrar deneniyor.")
+                self.play_song_at_index(pl, idx, auto=self._play_is_auto)
+                return
         self.playError.emit(pl, idx)
 
     # --- Dinleme geçmişi oturumu ---
@@ -713,6 +743,12 @@ class PlaybackEngine(QObject):
             session["seconds"] += delta
             if self._fallback_pos_ms is not None:
                 self._fallback_pos_ms += int(delta * 1000)
+            if (not session.get("cloud_queued")
+                    and not session["song"].get("_from_cloud_cache")
+                    and self.telegram_cache.auto_upload_enabled()
+                    and session["seconds"] >= self.telegram_cache.min_listen_seconds()):
+                session["cloud_queued"] = True
+                self.telegram_cache.enqueue_upload(session["song"], on_uploaded=self._on_cloud_uploaded)
 
     def _end_listen(self, completed: bool = False):
         session, self._listen = self._listen, None
@@ -899,7 +935,7 @@ class PlaybackEngine(QObject):
 
     def _xfade_resolve_worker(self, generation: int, playlist_name: str, index: int, song: dict):
         try:
-            url, is_offline = resolve_stream_url(song)
+            url, is_offline = self._resolve_song_stream(song)
         except Exception as e:
             log.error("%s %s", "Crossfade stream çözülemedi:", e)
             # Yumuşak geçiş başarısız — eski davranış: doğal bitişte play_next
@@ -1472,6 +1508,7 @@ class PlaybackEngine(QObject):
             return
         self._end_listen()
         self._closed = True
+        self.telegram_cache.close()
         self._play_generation += 1
         self._tick_timer.stop()
         self._preload_timer.stop()

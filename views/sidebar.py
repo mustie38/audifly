@@ -121,6 +121,7 @@ class SidebarWidget(QWidget):
     lyricsRequested = Signal()
     miniPlayerRequested = Signal()
     reportRequested = Signal()
+    telegramBackupRequested = Signal(str)
 
     COVER_SIZE = 36  # listedeki mini kapak boyutu
 
@@ -475,7 +476,8 @@ class SidebarWidget(QWidget):
             hit = cache.get(name)
             if hit is not None and hit[0] == path and hit[1] == mtime:
                 return hit[2]
-            pil_img = Image.open(path).convert("RGB")
+            with Image.open(path) as raw_img:
+                pil_img = raw_img.convert("RGB")
             square = crop_to_square(pil_img).resize(
                 (self.COVER_SIZE * 2, self.COVER_SIZE * 2), Image.Resampling.LANCZOS)
             pm = QPixmap.fromImage(pil_to_qimage(square))
@@ -537,6 +539,7 @@ class SidebarWidget(QWidget):
         change_cover_action = menu.addAction("🖼 Kapak Değiştir…")
         remove_cover_action = menu.addAction("❌ Kapağı Kaldır")
         export_m3u_action = menu.addAction("📤 M3U olarak dışa aktar")
+        tg_backup_action = menu.addAction("✈️ Telegram'a Yedekle")
         delete_action = menu.addAction("🗑 Sil")
 
         has_custom = bool(self.store.playlist_covers.get(name))
@@ -573,6 +576,8 @@ class SidebarWidget(QWidget):
         elif chosen == export_m3u_action:
             from mustiefly_qt.views.import_dialogs import export_playlist_m3u_dialog
             export_playlist_m3u_dialog(self.store, name, self)
+        elif chosen == tg_backup_action:
+            self.telegramBackupRequested.emit(name)
 
     # --- Özel kapak yönetimi ---
     def _change_playlist_cover(self, name: str):
@@ -584,7 +589,8 @@ class SidebarWidget(QWidget):
         if not path:
             return
         try:
-            pil_img = Image.open(path).convert("RGB")
+            with Image.open(path) as raw_img:
+                pil_img = raw_img.convert("RGB")
         except Exception as e:
             QMessageBox.critical(self, "Görsel Açılamadı",
                                  f"Seçilen dosya bir görsel olarak açılamadı:\n\n{e}")
@@ -593,9 +599,11 @@ class SidebarWidget(QWidget):
         os.makedirs(self.paths.covers_dir, exist_ok=True)
         dest_filename = f"{hashlib.md5(name.encode('utf-8')).hexdigest()}.jpg"
         dest_path = os.path.join(self.paths.covers_dir, dest_filename)
+        tmp_path = dest_path + ".tmp"
         try:
             square_img = crop_to_square(pil_img).resize((300, 300), Image.Resampling.LANCZOS)
-            square_img.save(dest_path, "JPEG", quality=90)
+            square_img.save(tmp_path, "JPEG", quality=90)
+            os.replace(tmp_path, dest_path)
         except Exception as e:
             QMessageBox.critical(self, "Kaydedilemedi",
                                  f"Kapak resmi kaydedilirken hata oluştu:\n\n{e}")

@@ -346,13 +346,19 @@ class EqualizerWindow(QWidget):
             btn.blockSignals(True)
             btn.setChecked(k == mode.key)
             btn.blockSignals(False)
-        self.enable_check.setText("✓ Aktif" if mode.key != "normal" else "Aktif")
+        eq_on = mode.key != "normal"
+        self.settings["equalizer_enabled"] = eq_on
+        self.enable_check.blockSignals(True)
+        self.enable_check.setChecked(eq_on)
+        self.enable_check.setText("✓ Aktif" if eq_on else "Aktif")
+        self.enable_check.blockSignals(False)
         self._sliders_updating = True
         try:
             self.band_values = [
                 float(mode.bands[i]) if i < len(mode.bands) else 0.0
                 for i in range(len(self.band_sliders))
             ]
+            self.settings["equalizer_bands"] = list(self.band_values)
             for i, slider in enumerate(self.band_sliders):
                 slider.setValue(int(round(self.band_values[i])))
         finally:

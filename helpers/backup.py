@@ -31,6 +31,7 @@ BACKUP_VERSION = 2
 NON_PORTABLE_SETTING_KEYS = {
     "_volume", "_rate", "now_playing_panel_visible", "last_session",
     "spotify_client_secret", "spotify_refresh_token", "spotify_access_token",
+    "telegram_cache_bot_token",
     "skipped_update_version",
 }
 MAX_BACKUP_BYTES = 64 * 1024 * 1024

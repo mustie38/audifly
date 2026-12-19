@@ -80,10 +80,11 @@ class SongRow(QWidget):
     moveRequested = Signal(int)
     addToRoomQueueRequested = Signal(int)
     artistRequested = Signal(str)
+    telegramUploadRequested = Signal(int)
     room_queue_enabled = False   # Birlikte Dinle odasındayken menüde gösterilir (app_window ayarlar)
 
     def __init__(self, index: int, song: dict, row_number: int | None = None,
-                 show_uploader: bool = True, parent=None):
+                 show_uploader: bool = True, parent=None, telegram_cached: bool = False):
         super().__init__(parent)
         self.index = index
         self.song = song
@@ -159,6 +160,13 @@ class SongRow(QWidget):
         self.offline_badge.setAccessibleName("Çevrimdışı kullanılabilir")
         self.offline_badge.setVisible(offline_path_for(song) is not None)
         text_layout.addWidget(self.offline_badge)
+        self.telegram_badge = QLabel("✈️")
+        self.telegram_badge.setObjectName("TelegramBadge")
+        self.telegram_badge.setToolTip("Telegram bulut önbelleğinde hazır (hızlı çalma)")
+        self.telegram_badge.setAccessibleName("Telegram bulut önbelleğinde hazır")
+        self.telegram_badge.setStyleSheet("font-size: 11px; color: #38bdf8; padding-left: 2px;")
+        self.telegram_badge.setVisible(bool(telegram_cached))
+        text_layout.addWidget(self.telegram_badge)
         layout.addWidget(text_box, stretch=1)
 
         if show_uploader:
@@ -298,8 +306,11 @@ class SongRow(QWidget):
             room_action = menu.addAction("👥 Oda Kuyruğuna Ekle")
         move_action = menu.addAction("📂 Başka Listeye Taşı…")
         download_action = None
+        tg_upload_action = None
         if not self.song.get("local_path"):
             download_action = menu.addAction("💾 Çevrimdışı indir")
+            if self.telegram_badge.isHidden():
+                tg_upload_action = menu.addAction("✈️ Telegram'a Yükle")
         like_action = menu.addAction(
             "💔 Beğenmekten vazgeç" if self.song.get("liked") else "♥ Beğen")
         copy_action = None
@@ -323,6 +334,8 @@ class SongRow(QWidget):
             self.moveRequested.emit(self.index)
         elif download_action is not None and chosen == download_action:
             self.downloadRequested.emit(self.index)
+        elif tg_upload_action is not None and chosen == tg_upload_action:
+            self.telegramUploadRequested.emit(self.index)
         elif chosen == like_action:
             self.likeToggled.emit(self.index)
         elif copy_action is not None and chosen == copy_action:

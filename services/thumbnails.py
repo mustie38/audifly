@@ -208,17 +208,23 @@ class ThumbnailService(QObject):
             getter = requests.get if getattr(requests.get, "__module__", "") != "requests.api" else self._session.get
             resp = getter(url, timeout=8)
             resp.raise_for_status()
-            img = Image.open(io.BytesIO(resp.content)).convert("RGB")
+            with Image.open(io.BytesIO(resp.content)) as raw_img:
+                img = raw_img.convert("RGB")
             self._cache_put(key, img)
 
-            # 2) Disk kalıcılığı — sonraki oturumlarda tekrar indirilmesin.
-            # TAM BOYUT kaydediyoruz: küçültüp saklasaydık "Şu An Çalıyor"
-            # panelindeki büyük kapaklar bulanık görünürdü.
+            # 2) Disk kalıcılığı — atomik yazım (yarım/bozuk JPEG bırakmaz).
             if path is not None:
+                tmp_path = f"{path}.{threading.get_ident()}.tmp"
                 try:
                     os.makedirs(os.path.dirname(path), exist_ok=True)
-                    img.save(path, "JPEG", quality=88)
+                    img.save(tmp_path, "JPEG", quality=88)
+                    os.replace(tmp_path, path)
                 except Exception as e:
+                    if os.path.exists(tmp_path):
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
                     log.error("%s %s", "Thumbnail diske yazılamadı:", e)
         except Exception as e:
             with self._lock:

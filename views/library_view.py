@@ -235,6 +235,8 @@ class LibraryView(QWidget):
         self.store.activePlaylistChanged.connect(lambda _: self._maybe_refresh_on_active_change())
         self.store.queueChanged.connect(self._on_queue_changed)
         self._playing = False  # MainWindow playStateChanged ile besler
+        if hasattr(self.playback, "telegramCacheChanged"):
+            self.playback.telegramCacheChanged.connect(self._refresh_telegram_badges)
         if self.thumbnails is not None:
             self.thumbnails.thumbnailReady.connect(self._on_thumbnail_ready)
 
@@ -646,6 +648,7 @@ class LibraryView(QWidget):
         if getattr(self, "_dirty", False):
             self._dirty = False
             self._run_scheduled_render()
+        QTimer.singleShot(0, self._populate_visible)
 
     def _schedule_render(self):
         """Store sinyalleri için: kısa süre içindeki tüm tetiklemeleri tek çizime indirir
@@ -727,9 +730,43 @@ class LibraryView(QWidget):
             self.list_widget.addItem(item)
             self.list_widget.setItemWidget(item, empty)
 
+    def _upload_song_to_telegram(self, playlist_name: str, index: int):
+        tg = getattr(self.playback, "telegram_cache", None)
+        if tg is None or not tg.is_configured():
+            QMessageBox.information(
+                self, "Telegram Önbelleği",
+                "Önce Ayarlar → Depolama → ✈️ Telegram Bulut Ses Önbelleği bölümünden "
+                "Bot Token ve Kanal / Chat ID bilgilerini kaydedip etkinleştir.")
+            return
+        songs = self.store.playlists.get(playlist_name) or []
+        if not (0 <= index < len(songs)):
+            return
+        song = songs[index]
+        ok = tg.enqueue_upload(song, on_uploaded=self.playback._on_cloud_uploaded, force=True)
+        if ok:
+            self.playback.statusMessage.emit(
+                f"✈️ Telegram'a yükleniyor: {song.get('title', 'Şarkı')}", "info")
+        else:
+            self.playback.statusMessage.emit(
+                "Bu şarkı zaten Telegram önbelleğinde veya sırada.", "info")
+
+    def _refresh_telegram_badges(self):
+        tg_cache = getattr(self.playback, "telegram_cache", None)
+        if tg_cache is None:
+            return
+        for row_idx in list(self._live_rows):
+            item = self.list_widget.item(row_idx)
+            if item is None:
+                continue
+            w = self.list_widget.itemWidget(item)
+            if isinstance(w, SongRow) and hasattr(w, "telegram_badge"):
+                w.telegram_badge.setVisible(tg_cache.has_song(w.song))
+
     def _make_row(self, i: int) -> SongRow:
         playlist_name, idx, song = self._current_songs_index[i]
-        row = SongRow(idx, song, row_number=i + 1)
+        tg_cache = getattr(self.playback, "telegram_cache", None)
+        tg_cached = bool(tg_cache and tg_cache.has_song(song))
+        row = SongRow(idx, song, row_number=i + 1, telegram_cached=tg_cached)
         row.playlist_name = playlist_name  # sürükle-bırak kaynağı
         row.set_current(
             playlist_name == self.playback.playing_playlist and idx == self.playback.current_index,
@@ -740,6 +777,8 @@ class LibraryView(QWidget):
         row.removeRequested.connect(lambda i, pl=playlist_name: self.store.remove_song(pl, i))
         row.downloadRequested.connect(
             lambda i, pl=playlist_name: self.playback.download_song_for_offline(pl, i))
+        row.telegramUploadRequested.connect(
+            lambda i, pl=playlist_name: self._upload_song_to_telegram(pl, i))
         row.addToQueueRequested.connect(
             lambda i, pl=playlist_name, s=song: self.store.add_to_queue(pl, i, s))
         row.playNextRequested.connect(
@@ -785,10 +824,6 @@ class LibraryView(QWidget):
 
     def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
-        QTimer.singleShot(0, self._populate_visible)
-
-    def showEvent(self, event):  # noqa: N802
-        super().showEvent(event)
         QTimer.singleShot(0, self._populate_visible)
 
     def _build_empty_state(self) -> QWidget:
