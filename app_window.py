@@ -181,6 +181,9 @@ class MainWindow(QMainWindow):
         self.store.playlistsChanged.connect(self._schedule_fb_push)
         if self.firebase_sync.is_active:
             QTimer.singleShot(3500, self._fb_periodic_sync_bg)
+            QTimer.singleShot(4500, lambda: threading.Thread(
+                target=self._fb_sync_profile_telegram_bg, daemon=True, name="fb-tg-sync"
+            ).start())
             self._fb_poll_timer.start()
             self._fb_cmd_timer.start()
 
@@ -1863,6 +1866,26 @@ class MainWindow(QMainWindow):
 
         threading.Thread(target=worker, daemon=True, name="fb-poll").start()
 
+    def _fb_sync_profile_telegram_bg(self):
+        """PC'deki Telegram Bot Token & Chat ID bilgisini kullanıcının kendi
+        Firebase profiline yazar (mobilde tek tık Google girişte otomatik gelsin)."""
+        if not self.firebase_sync.is_active:
+            return
+        tg_tok = (self.settings.get("telegram_cache_bot_token") or "").strip()
+        tg_cid = (self.settings.get("telegram_cache_chat_id") or "").strip()
+        if not tg_tok or not tg_cid:
+            return
+        self.firebase_sync.push_profile(
+            self.username,
+            self.settings.get("firebase_email", ""),
+            display_name=self.settings.get("profile_display_name", ""),
+            bio=self.settings.get("profile_bio", ""),
+            avatar_emoji=self.settings.get("profile_avatar_emoji", ""),
+            avatar_color=self.settings.get("profile_avatar_color", ""),
+            telegram_bot_token=tg_tok,
+            telegram_chat_id=tg_cid,
+        )
+
     def trigger_firebase_sync_now(self, on_done=None):
         """Elle veya giriş sonrası çift yönlü senkron (çek → birleştir → gönder)."""
         if not self.firebase_sync.is_active:
@@ -1879,6 +1902,7 @@ class MainWindow(QMainWindow):
                     self._fb_last_remote_ts = max(self._fb_last_remote_ts, ts)
                     self._fbRemoteLibrary.emit(remote)
                 ok = self.firebase_sync.push_library(snap)
+                self._fb_sync_profile_telegram_bg()
                 if on_done:
                     on_done(ok, "Firebase ile senkronize edildi." if ok else "Firebase yazma hatası.")
             except Exception as e:

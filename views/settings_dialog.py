@@ -1414,10 +1414,50 @@ class SettingsView(QWidget):
 
     def _on_tg_sync_done(self, ok: bool, message: str):
         self.tg_sync_btn.setEnabled(True)
+        imported = 0
         if ok:
             self._refresh_tg_stats_label()
+            if self.store is not None and self._telegram_cache is not None:
+                from mustiefly_qt.helpers.constants import DEFAULT_PLAYLIST_NAME
+                from mustiefly_qt.services.telegram_cache import extract_track_id
+
+                existing_by_id = {}
+                for songs in self.store.playlists.values():
+                    for s in songs:
+                        tid = extract_track_id(s)
+                        if tid:
+                            existing_by_id[tid] = s
+                target_pl = (
+                    DEFAULT_PLAYLIST_NAME
+                    if DEFAULT_PLAYLIST_NAME in self.store.playlists
+                    else next(iter(self.store.playlists), DEFAULT_PLAYLIST_NAME)
+                )
+                self.store.playlists.setdefault(target_pl, [])
+                updated = 0
+                for song in self._telegram_cache.export_index_as_songs():
+                    tid = extract_track_id(song)
+                    if not tid:
+                        continue
+                    if tid not in existing_by_id:
+                        self.store.playlists[target_pl].append(song)
+                        existing_by_id[tid] = song
+                        imported += 1
+                    else:
+                        cur = existing_by_id[tid]
+                        if (
+                            (not cur.get("uploader") or cur.get("uploader") == "Bilinmeyen Sanatçı")
+                            and song.get("uploader")
+                            and song.get("uploader") != "Bilinmeyen Sanatçı"
+                        ):
+                            cur["uploader"] = song["uploader"]
+                            cur["title"] = song["title"]
+                            updated += 1
+                if imported > 0 or updated > 0:
+                    self.store.save()
+                    self.store.playlistsChanged.emit()
         prefix = "🟢 " if ok else "🔴 "
-        self.tg_status_label.setText(prefix + message)
+        extra = f" ({imported} şarkı kütüphaneye aktarıldı!)" if imported > 0 else ""
+        self.tg_status_label.setText(prefix + message + extra)
 
     # --- Firebase Bulut Senkronizasyonu ---
     def _fb_google_auth(self):

@@ -362,9 +362,103 @@ class TelegramCacheService:
                     self._meta["pinned_index_message_id"] = pinned["message_id"]
             self._save_index()
             self._save_meta()
+            self.enrich_index_artists()
             return True, f"Senkronize edildi! {added} yeni şarkı eklendi (toplam {total} şarkı)."
         except Exception as e:
             return False, f"Senkronizasyon hatası: {_mask_token(str(e), token)}"
+
+    def enrich_index_artists(self, max_workers: int = 6) -> int:
+        """İndekste sanatçısı eksik olan YouTube şarkıları için oEmbed API ile gerçek sanatçı adını doldurur."""
+        with self._lock:
+            missing = [
+                tid
+                for tid, meta in self._index.items()
+                if isinstance(tid, str)
+                and len(tid) == 11
+                and not tid.startswith(("__", "u_"))
+                and isinstance(meta, dict)
+                and not (meta.get("artist") or meta.get("uploader") or "").strip()
+            ]
+        if not missing:
+            return 0
+
+        def _fetch_one(tid: str) -> tuple[str, str]:
+            try:
+                r = requests.get(
+                    "https://www.youtube.com/oembed",
+                    params={
+                        "url": f"https://www.youtube.com/watch?v={tid}",
+                        "format": "json",
+                    },
+                    timeout=5,
+                )
+                if r.status_code == 200:
+                    author = (r.json().get("author_name") or "").strip()
+                    if author.endswith(" - Topic"):
+                        author = author[:-8].strip()
+                    if author:
+                        return tid, author
+            except Exception:
+                pass
+            return tid, ""
+
+        updated = 0
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for tid, artist in pool.map(_fetch_one, missing):
+                if artist:
+                    with self._lock:
+                        if tid in self._index and isinstance(self._index[tid], dict):
+                            self._index[tid]["artist"] = artist
+                            updated += 1
+        if updated > 0:
+            self._save_index()
+        return updated
+
+    def export_index_as_songs(self) -> list[dict]:
+        """Yerel Telegram indeksindeki tüm şarkıları PlaylistStore uyumlu sözlük listesi olarak döner."""
+        songs: list[dict] = []
+        with self._lock:
+            items = list(self._index.items())
+        for tid, meta in items:
+            if not isinstance(tid, str) or tid.startswith("__") or not isinstance(meta, dict):
+                continue
+            if not meta.get("file_id"):
+                continue
+            url = (meta.get("webpage_url") or "").strip()
+            if not url:
+                if len(tid) == 11 and not tid.startswith("u_"):
+                    url = f"https://www.youtube.com/watch?v={tid}"
+                else:
+                    url = f"https://t.me/c/{tid}"
+            thumb = (meta.get("thumbnail") or "").strip() or None
+            if not thumb and len(tid) == 11 and not tid.startswith("u_"):
+                thumb = f"https://i.ytimg.com/vi/{tid}/hqdefault.jpg"
+            raw_title = (meta.get("title") or "Bilinmeyen Şarkı").strip()
+            artist = (meta.get("artist") or meta.get("uploader") or "").strip()
+            clean_title = raw_title
+            if not artist:
+                for sep in (" - ", " – ", " — ", " | "):
+                    if sep in raw_title:
+                        left, right = raw_title.split(sep, 1)
+                        if left.strip() and right.strip():
+                            artist = left.strip()
+                            clean_title = right.strip()
+                            break
+            if not artist:
+                artist = "Bilinmeyen Sanatçı"
+            songs.append({
+                "title": clean_title,
+                "uploader": artist,
+                "webpage_url": url,
+                "duration": int(meta.get("duration") or 0),
+                "thumbnail": thumb,
+                "liked": False,
+                "cached_path": None,
+                "added_date": "",
+                "play_count": 0,
+                "last_played": None,
+            })
+        return songs
 
     def is_configured(self) -> bool:
         s = self.settings
@@ -636,6 +730,8 @@ class TelegramCacheService:
                         self._index[tid] = {
                             "file_id": file_id,
                             "title": title,
+                            "artist": (song.get("uploader") or "").strip(),
+                            "duration": int(song.get("duration") or 0),
                             "size": size,
                             "uploaded_at": int(time.time()),
                         }

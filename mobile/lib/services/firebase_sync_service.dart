@@ -27,6 +27,8 @@ class RemoteProfile {
   final String avatarEmoji;
   final String avatarColor;
   final String email;
+  final String telegramBotToken;
+  final String telegramChatId;
 
   const RemoteProfile({
     required this.username,
@@ -35,6 +37,8 @@ class RemoteProfile {
     this.avatarEmoji = '🎧',
     this.avatarColor = '#FF7A3D',
     this.email = '',
+    this.telegramBotToken = '',
+    this.telegramChatId = '',
   });
 
   factory RemoteProfile.fromMap(Map<String, dynamic> map) {
@@ -49,6 +53,8 @@ class RemoteProfile {
           ? '#FF7A3D'
           : (map['avatarColor'] ?? '').toString().trim(),
       email: (map['email'] ?? '').toString().trim(),
+      telegramBotToken: (map['telegramBotToken'] ?? '').toString().trim(),
+      telegramChatId: (map['telegramChatId'] ?? '').toString().trim(),
     );
   }
 }
@@ -621,6 +627,8 @@ h2{margin:0 0 8px;color:#FF7A3D}p{margin:0;color:#b8b0cc;font-size:14px}</style>
     String bio = '',
     String avatarEmoji = '',
     String avatarColor = '',
+    String telegramBotToken = '',
+    String telegramChatId = '',
   }) async {
     final clean = username.trim();
     if (clean.length < 3 || clean.length > 32) return false;
@@ -642,6 +650,12 @@ h2{margin:0 0 8px;color:#FF7A3D}p{margin:0;color:#b8b0cc;font-size:14px}</style>
     }
     if (avatarColor.trim().isNotEmpty) {
       payload['avatarColor'] = _clampStr(avatarColor, 16);
+    }
+    if (telegramBotToken.trim().isNotEmpty) {
+      payload['telegramBotToken'] = _clampStr(telegramBotToken, 200);
+    }
+    if (telegramChatId.trim().isNotEmpty) {
+      payload['telegramChatId'] = _clampStr(telegramChatId, 64);
     }
     return _putDoc('profile', payload);
   }

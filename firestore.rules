@@ -52,6 +52,8 @@ rules_version = '2';
 //   - avatarEmoji: string (optional, max 16 chars) - Profile avatar emoji
 //   - avatarColor: string (optional, max 16 chars) - Profile avatar color token/hex
 //   - email: string (optional, max 200 chars) - Account email (PII, owner-only)
+//   - telegramBotToken: string (optional, max 200 chars) - Telegram cache bridge bot token (secret, owner-only)
+//   - telegramChatId: string (optional, max 64 chars) - Telegram cache bridge chat ID (owner-only)
 //   - createdAt: int (optional, >= 0) - Profile creation epoch timestamp
 //   - updatedAt: int (required, >= 0) - Last update epoch timestamp
 //
@@ -220,6 +222,8 @@ service cloud.firestore {
                'avatarEmoji',
                'avatarColor',
                'email',
+               'telegramBotToken',
+               'telegramChatId',
                'createdAt',
                'updatedAt'
              ]) &&
@@ -233,6 +237,8 @@ service cloud.firestore {
              isValidOptionalString(data, 'avatarEmoji', 16) &&
              isValidOptionalString(data, 'avatarColor', 16) &&
              isValidOptionalString(data, 'email', 200) &&
+             isValidOptionalString(data, 'telegramBotToken', 200) &&
+             isValidOptionalString(data, 'telegramChatId', 64) &&
              isValidOptionalNonNegativeInt(data, 'createdAt') &&
              isValidNonNegativeInt(data.updatedAt);
     }

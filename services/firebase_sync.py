@@ -594,6 +594,8 @@ class FirebaseSyncService:
         bio: str = "",
         avatar_emoji: str = "",
         avatar_color: str = "",
+        telegram_bot_token: str = "",
+        telegram_chat_id: str = "",
     ) -> bool:
         if not self.is_signed_in:
             return False
@@ -618,6 +620,12 @@ class FirebaseSyncService:
         ac = _clamp_str(avatar_color, 16)
         if ac:
             payload["avatarColor"] = ac
+        tg_tok = _clamp_str(telegram_bot_token, 200)
+        if tg_tok:
+            payload["telegramBotToken"] = tg_tok
+        tg_cid = _clamp_str(telegram_chat_id, 64)
+        if tg_cid:
+            payload["telegramChatId"] = tg_cid
         return self._put_doc("profile", payload)
 
     # ------------------------------------------------------------------

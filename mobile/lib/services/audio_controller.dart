@@ -1343,6 +1343,8 @@ class AudioController extends ChangeNotifier {
         bio: profileBio,
         avatarEmoji: profileAvatarEmoji,
         avatarColor: profileAvatarColor,
+        telegramBotToken: botToken,
+        telegramChatId: chatId,
       );
     }
     return true;
@@ -1363,6 +1365,17 @@ class AudioController extends ChangeNotifier {
     await prefs.setString(_kFbBio, profileBio);
     await prefs.setString(_kFbAvatarEmoji, profileAvatarEmoji);
     await prefs.setString(_kFbAvatarColor, profileAvatarColor);
+
+    // Hesaba tanımlı Telegram köprü bilgileri bulutta varsa otomatik uygula ve şarkıları çek!
+    if (p.telegramBotToken.isNotEmpty && p.telegramChatId.isNotEmpty) {
+      final changed = p.telegramBotToken != botToken || p.telegramChatId != chatId;
+      if (changed) {
+        await saveCredentials(p.telegramBotToken, p.telegramChatId);
+        unawaited(syncFromTelegram());
+      } else if (allArchiveTracks.isEmpty) {
+        unawaited(syncFromTelegram());
+      }
+    }
     notifyListeners();
   }
 

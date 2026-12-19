@@ -297,6 +297,8 @@ class ProfileView(QWidget):
                     bio=bio,
                     avatar_emoji=self._selected_emoji,
                     avatar_color=self._selected_color,
+                    telegram_bot_token=self.settings.get("telegram_cache_bot_token", ""),
+                    telegram_chat_id=self.settings.get("telegram_cache_chat_id", ""),
                 )
 
             threading.Thread(target=worker, daemon=True, name="fb-profile-save").start()
