@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:audifly_mobile/models/track.dart';
+import 'package:audifly_mobile/services/lyrics_service.dart';
 
 void main() {
   test('extractYouTubeId handles watch, youtu.be, shorts, and music URLs', () {
@@ -47,5 +48,16 @@ void main() {
     expect(formatDuration(Duration.zero), '00:00');
     expect(formatBytes(512), '512 B');
     expect(formatBytes(3 * 1024 * 1024), '3.0 MB');
+  });
+
+  test('MobileLyricsService.parseLrc parses synced timestamps in order', () {
+    final lines = MobileLyricsService.parseLrc(
+      '[00:12.50]İkinci satır\n[00:05.10]İlk satır\n[01:02.000]Üçüncü satır',
+    );
+    expect(lines.length, 3);
+    expect(lines[0].text, 'İlk satır');
+    expect(lines[0].time, const Duration(seconds: 5, milliseconds: 100));
+    expect(lines[1].text, 'İkinci satır');
+    expect(lines[2].time, const Duration(minutes: 1, seconds: 2));
   });
 }
