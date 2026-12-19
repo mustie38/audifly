@@ -147,26 +147,28 @@ class SongRow(QWidget):
             song.get("uploader", "Bilinmeyen Sanatçı"),
             song,
         )
-        text_box = QWidget()
+        text_box = QWidget(self)
         text_layout = QHBoxLayout(text_box)
         text_layout.setContentsMargins(0, 0, 0, 0)
         text_layout.setSpacing(4)
-        title_label = QLabel(parsed_title if len(parsed_title) <= 60 else parsed_title[:57] + "...")
+        title_label = QLabel(parsed_title if len(parsed_title) <= 60 else parsed_title[:57] + "...", text_box)
         title_label.setObjectName("RowTitle")
         text_layout.addWidget(title_label)
-        self.offline_badge = QLabel("✓")
+        self.offline_badge = QLabel("✓", text_box)
         self.offline_badge.setObjectName("OfflineBadge")
         self.offline_badge.setToolTip("Çevrimdışı kullanılabilir")
         self.offline_badge.setAccessibleName("Çevrimdışı kullanılabilir")
-        self.offline_badge.setVisible(offline_path_for(song) is not None)
         text_layout.addWidget(self.offline_badge)
-        self.telegram_badge = QLabel("✈️")
+        if offline_path_for(song) is None:
+            self.offline_badge.hide()
+        self.telegram_badge = QLabel("✈️", text_box)
         self.telegram_badge.setObjectName("TelegramBadge")
         self.telegram_badge.setToolTip("Telegram bulut önbelleğinde hazır (hızlı çalma)")
         self.telegram_badge.setAccessibleName("Telegram bulut önbelleğinde hazır")
         self.telegram_badge.setStyleSheet("font-size: 11px; color: #38bdf8; padding-left: 2px;")
-        self.telegram_badge.setVisible(bool(telegram_cached))
         text_layout.addWidget(self.telegram_badge)
+        if not telegram_cached:
+            self.telegram_badge.hide()
         layout.addWidget(text_box, stretch=1)
 
         if show_uploader:
