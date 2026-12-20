@@ -75,6 +75,7 @@ class MainWindow(QMainWindow):
     _tgIncomingPlaylist = Signal(str, list)  # Telegram grubuna atılan YouTube çalma listesi
     _fbRemoteLibrary = Signal(dict)  # Firebase Firestore'dan gelen uzak kütüphane güncellemesi
     _fbRemoteCommand = Signal(dict)  # Mobilden Firebase üzerinden gelen uzaktan kumanda komutu
+    _fbRemotePlayback = Signal(object)  # Mobilde şu an çalan şarkı bilgisi (dict | None)
 
     def __init__(self, username: str, paths: AppPaths, settings: dict):
         super().__init__()
@@ -169,6 +170,10 @@ class MainWindow(QMainWindow):
         self._fb_push_timer.setSingleShot(True)
         self._fb_push_timer.setInterval(5000)
         self._fb_push_timer.timeout.connect(self._fb_push_library_bg)
+        self._fb_pb_timer = QTimer(self)
+        self._fb_pb_timer.setSingleShot(True)
+        self._fb_pb_timer.setInterval(1500)
+        self._fb_pb_timer.timeout.connect(self._fb_push_playback_now_bg)
         self._fb_poll_timer = QTimer(self)
         self._fb_poll_timer.setInterval(25_000)
         self._fb_poll_timer.timeout.connect(self._fb_periodic_sync_bg)
@@ -178,7 +183,12 @@ class MainWindow(QMainWindow):
         self._fb_last_cmd_id = ""
         self._fbRemoteLibrary.connect(self._apply_fb_remote_library)
         self._fbRemoteCommand.connect(self._execute_fb_remote_command)
+        self._fbRemotePlayback.connect(self._update_mobile_handoff_bar)
+        self._mobile_handoff_state: dict | None = None
         self.store.playlistsChanged.connect(self._schedule_fb_push)
+        self.playback.telegramCacheChanged.connect(self._schedule_fb_push)
+        self.playback.trackChanged.connect(lambda *_a: self._schedule_fb_playback_push())
+        self.playback.playStateChanged.connect(lambda *_a: self._schedule_fb_playback_push())
         if self.firebase_sync.is_active:
             QTimer.singleShot(3500, self._fb_periodic_sync_bg)
             QTimer.singleShot(4500, lambda: threading.Thread(
@@ -208,7 +218,34 @@ class MainWindow(QMainWindow):
 
         from mustiefly_qt.views.top_bar import TopBar
         self.top_bar = TopBar(username)
+        self.top_bar.set_profile_appearance(
+            settings.get("profile_avatar_emoji") or "🎧",
+            settings.get("profile_avatar_color") or "#FF7A3D",
+            settings.get("profile_display_name") or username,
+            settings.get("profile_avatar_photo") or "",
+        )
         right.addWidget(self.top_bar)
+
+        # Mobilde çalan şarkıyı PC'ye devralma çubuğu (Spotify Connect Handoff)
+        self._mobile_handoff_bar = QWidget()
+        self._mobile_handoff_bar.setStyleSheet(
+            "background: rgba(124, 58, 237, 0.18); "
+            "border-bottom: 1px solid rgba(167, 139, 250, 0.3);"
+        )
+        hb_lay = QHBoxLayout(self._mobile_handoff_bar)
+        hb_lay.setContentsMargins(16, 6, 16, 6)
+        hb_lay.setSpacing(10)
+        self._mobile_handoff_lbl = QLabel("")
+        self._mobile_handoff_lbl.setStyleSheet("font-size: 12.5px; font-weight: 600;")
+        hb_lay.addWidget(self._mobile_handoff_lbl, stretch=1)
+        hb_btn = QPushButton("🖥️  PC'de Devam Et ▶")
+        hb_btn.setObjectName("Primary")
+        hb_btn.setCursor(Qt.PointingHandCursor)
+        hb_btn.setStyleSheet("padding: 4px 12px; font-size: 12px; border-radius: 8px;")
+        hb_btn.clicked.connect(self._continue_from_mobile_playback)
+        hb_lay.addWidget(hb_btn)
+        self._mobile_handoff_bar.hide()
+        right.addWidget(self._mobile_handoff_bar)
 
         content = QHBoxLayout()
         content.setContentsMargins(0, 0, 0, 0)
@@ -247,7 +284,8 @@ class MainWindow(QMainWindow):
         self._tg_poll_timer.start()
         if self.playback.telegram_cache.is_configured():
             threading.Thread(target=self._startup_telegram_sync, daemon=True).start()
-            # Uygulama kapalıyken dışarıdan atılan Telegram isteklerini açılışta hemen (1.5 sn) aktar
+        if self.playback.telegram_cache.is_configured() or self.firebase_sync.is_active:
+            # Uygulama kapalıyken dışarıdan atılan Telegram/Firebase isteklerini açılışta hemen (1.5 sn) aktar
             QTimer.singleShot(1500, self._poll_telegram_incoming_links)
         self._pre_settings_index = 0
 
@@ -265,6 +303,8 @@ class MainWindow(QMainWindow):
         )
         self.profile_view.playSongRequested.connect(self._play_single_track)
         self.profile_view.logoutRequested.connect(self._logout_account)
+        self.profile_view.profileAppearanceChanged.connect(self.top_bar.set_profile_appearance)
+        self.top_bar.profileRequested.connect(self.show_profile_view)
 
         self.view_stack = QStackedWidget()
         self.view_stack.addWidget(self.home_view)      # index 0
@@ -598,10 +638,14 @@ class MainWindow(QMainWindow):
         self._really_quit = True
         if hasattr(self, "_fb_push_timer"):
             self._fb_push_timer.stop()
+        if hasattr(self, "_fb_pb_timer"):
+            self._fb_pb_timer.stop()
         if hasattr(self, "_fb_poll_timer"):
             self._fb_poll_timer.stop()
         if hasattr(self, "_fb_cmd_timer"):
             self._fb_cmd_timer.stop()
+        if hasattr(self, "firebase_sync") and self.firebase_sync is not None:
+            self.firebase_sync.close()
         if hasattr(self, "_tg_poll_timer"):
             self._tg_poll_timer.stop()
         self.close()
@@ -1371,15 +1415,26 @@ class MainWindow(QMainWindow):
             pass
 
     def _poll_telegram_incoming_links(self):
-        """Gruba telefondan atılan yeni YouTube şarkı/playlist linklerini 20 sn'de bir tarar."""
+        """Telegram grubundan ve Firebase çevrimdışı inbox'tan gelen YouTube şarkı/playlist linklerini tarar."""
         tg = self.playback.telegram_cache
-        if self._tg_poll_busy or not tg.is_configured():
+        tg_ready = tg.is_configured()
+        fb_ready = bool(getattr(self, "firebase_sync", None) and self.firebase_sync.is_active)
+        if self._tg_poll_busy or (not tg_ready and not fb_ready):
             return
         self._tg_poll_busy = True
 
         def worker():
             try:
-                urls = tg.poll_incoming_youtube_urls()
+                urls: list[str] = []
+                if tg_ready:
+                    urls.extend(tg.poll_incoming_youtube_urls())
+                if fb_ready:
+                    fb_urls = self.firebase_sync.pull_inbox_urls()
+                    if fb_urls:
+                        self.firebase_sync.clear_inbox_urls()
+                        for u in fb_urls:
+                            if u not in urls:
+                                urls.append(u)
                 if not urls:
                     return
                 if len(urls) > 1:
@@ -1387,17 +1442,21 @@ class MainWindow(QMainWindow):
                         f"📲 Telegram'dan bekleyen {len(urls)} istek alındı, aktarılıyor…", "info")
                 import yt_dlp
                 from mustiefly_qt.helpers.constants import yt_dlp_base_opts
+                from mustiefly_qt.services.firebase_sync import parse_inbox_entry
                 from mustiefly_qt.services.telegram_cache import is_youtube_playlist_url
                 single_opts = yt_dlp_base_opts(quiet=True, noplaylist=True)
                 pl_opts = yt_dlp_base_opts(quiet=True, noplaylist=False, extract_flat="in_playlist")
-                for url in urls:
+                for raw_entry in urls:
+                    target_pl, url = parse_inbox_entry(raw_entry)
+                    if not url:
+                        continue
                     try:
                         if is_youtube_playlist_url(url):
                             with yt_dlp.YoutubeDL(pl_opts) as ydl:
                                 info = ydl.extract_info(url, download=False)
                             if not isinstance(info, dict):
                                 continue
-                            pl_title = (info.get("title") or "Telegram Listesi").strip()[:60]
+                            pl_title = target_pl or (info.get("title") or "Telegram Listesi").strip()[:60]
                             raw_entries = info.get("entries") or []
                             songs = []
                             for e in raw_entries:
@@ -1435,6 +1494,8 @@ class MainWindow(QMainWindow):
                                 "uploader": info.get("uploader") or info.get("channel") or "Bilinmeyen Sanatçı",
                                 "thumbnail": info.get("thumbnail"),
                             }
+                            if target_pl:
+                                song["_target_playlist"] = target_pl
                             self._tgIncomingSong.emit(song)
                     except Exception as e:
                         log.warning("Telegram'dan gelen YouTube linki çözülemedi (%s): %s", url, e)
@@ -1444,7 +1505,13 @@ class MainWindow(QMainWindow):
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_tg_incoming_song(self, song: dict):
-        pl = self.store.active_playlist
+        target_pl = song.pop("_target_playlist", None)
+        if isinstance(target_pl, str) and target_pl.strip():
+            pl = target_pl.strip()[:60]
+            if pl not in self.store.playlists:
+                self.store.playlists[pl] = []
+        else:
+            pl = self.store.active_playlist
         existing = self.store.playlists.get(pl) or []
         url = song.get("webpage_url")
         title = song.get("title") or "Şarkı"
@@ -1807,6 +1874,44 @@ class MainWindow(QMainWindow):
         if getattr(self, "firebase_sync", None) and self.firebase_sync.is_active:
             self._fb_push_timer.start()
 
+    def _schedule_fb_playback_push(self):
+        if getattr(self, "firebase_sync", None) and self.firebase_sync.is_active:
+            self._fb_pb_timer.start()
+
+    def _fb_push_playback_now_bg(self):
+        if not self.firebase_sync.is_active:
+            return
+        song = getattr(self.playback, "current_song", None)
+        if not isinstance(song, dict):
+            return
+        playing = bool(getattr(self.playback, "is_playing", False))
+        pos_ms = 0
+        dur_ms = 0
+        if getattr(self.playback, "player", None) is not None:
+            try:
+                pos_ms = max(0, int(self.playback.player.get_time() or 0))
+                dur_ms = max(0, int(self.playback.player.get_length() or 0))
+            except Exception:
+                pass
+        song_snap = dict(song)
+
+        def worker():
+            try:
+                from mustiefly_qt.services.telegram_cache import extract_track_id
+                tkey = extract_track_id(song_snap) or ""
+                self.firebase_sync.push_playback(
+                    title=song_snap.get("title") or "",
+                    artist=song_snap.get("uploader") or "",
+                    track_key=tkey,
+                    playing=playing,
+                    position_ms=pos_ms,
+                    duration_ms=dur_ms,
+                )
+            except Exception as e:
+                log.warning("Firebase anlık çalan durumu gönderilemedi: %s", e)
+
+        threading.Thread(target=worker, daemon=True, name="fb-pb-push").start()
+
     def _fb_snapshot_playlists(self) -> dict[str, list[dict]]:
         return {
             name: [dict(s) for s in songs]
@@ -1861,6 +1966,18 @@ class MainWindow(QMainWindow):
                         position_ms=pos_ms,
                         duration_ms=dur_ms,
                     )
+                else:
+                    # PC çalmıyorken mobilde çalan şarkı var mı kontrol et (Handoff)
+                    remote_pb = self.firebase_sync.pull_playback()
+                    if isinstance(remote_pb, dict) and remote_pb.get("device") == "mobile":
+                        import time as _t
+                        age_ms = int(_t.time() * 1000) - int(remote_pb.get("updatedAt") or 0)
+                        if remote_pb.get("playing") and age_ms < 90_000:
+                            self._fbRemotePlayback.emit(remote_pb)
+                        else:
+                            self._fbRemotePlayback.emit(None)
+                    else:
+                        self._fbRemotePlayback.emit(None)
             except Exception as e:
                 log.warning("Firebase periyodik senkron hatası: %s", e)
 
@@ -1882,6 +1999,7 @@ class MainWindow(QMainWindow):
             bio=self.settings.get("profile_bio", ""),
             avatar_emoji=self.settings.get("profile_avatar_emoji", ""),
             avatar_color=self.settings.get("profile_avatar_color", ""),
+            avatar_photo=self.settings.get("profile_avatar_photo", ""),
             telegram_bot_token=tg_tok,
             telegram_chat_id=tg_cid,
         )
@@ -1910,6 +2028,50 @@ class MainWindow(QMainWindow):
                     on_done(False, f"Senkron hatası: {e}")
 
         threading.Thread(target=worker, daemon=True, name="fb-sync-now").start()
+
+    def _update_mobile_handoff_bar(self, state):
+        self._mobile_handoff_state = state if isinstance(state, dict) else None
+        if not self._mobile_handoff_state or getattr(self.playback, "is_playing", False):
+            self._mobile_handoff_bar.hide()
+            return
+        title = self._mobile_handoff_state.get("title") or "Bilinmeyen Şarkı"
+        artist = self._mobile_handoff_state.get("artist") or ""
+        suffix = f" — {artist}" if artist else ""
+        self._mobile_handoff_lbl.setText(f"📱 Telefonda çalıyor: {title}{suffix}")
+        self._mobile_handoff_bar.show()
+
+    def _continue_from_mobile_playback(self):
+        state = self._mobile_handoff_state
+        if not isinstance(state, dict):
+            return
+        tkey = str(state.get("trackKey") or "")
+        pos_ms = int(state.get("positionMs") or 0)
+        if not tkey:
+            return
+        from mustiefly_qt.services.telegram_cache import extract_track_id
+        for pl_name, songs in self.store.playlists.items():
+            for idx, s in enumerate(songs):
+                if extract_track_id(s) == tkey:
+                    self._mobile_handoff_bar.hide()
+                    self.playback.play_song_at_index(pl_name, idx)
+                    if pos_ms > 3000:
+                        QTimer.singleShot(
+                            1400,
+                            lambda ms=pos_ms: self.playback.player.set_time(ms)
+                            if getattr(self.playback, "player", None) is not None else None,
+                        )
+                    # Telefonun eş zamanlı çalmaya devam etmemesi için duraklatma komutu gönder
+                    threading.Thread(
+                        target=lambda: self.firebase_sync.send_command(
+                            target="mobile", action="toggle"
+                        ),
+                        daemon=True,
+                        name="fb-pause-mobile",
+                    ).start()
+                    self.statusBar().showMessage(
+                        f"📱 Telefondan devralındı: {s.get('title', '')}", 3500)
+                    return
+        self.statusBar().showMessage("Bu şarkı PC kütüphanesinde henüz bulunamadı.", 3000)
 
     def _apply_fb_remote_library(self, remote: dict):
         from mustiefly_qt.services.firebase_sync import merge_remote_library_into_pc
@@ -1969,17 +2131,25 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
         elif action == "volume":
-            vol = max(0, min(100, int(cmd.get("volume") or 80)))
-            self.playback.set_volume(vol)
+            raw_v = cmd.get("volume")
+            vol = max(0, min(100, int(raw_v) if raw_v is not None else 80))
+            self.playback.change_volume(vol)
             self.statusBar().showMessage(f"📱 Mobil kumanda: Ses %{vol}", 2500)
         elif action == "play_track":
             tkey = str(cmd.get("trackKey") or "")
+            pos_ms = int(cmd.get("positionMs") or 0)
             if tkey:
                 from mustiefly_qt.services.telegram_cache import extract_track_id
                 for pl_name, songs in self.store.playlists.items():
                     for idx, s in enumerate(songs):
                         if extract_track_id(s) == tkey:
-                            self.playback.play_song(pl_name, idx)
+                            self.playback.play_song_at_index(pl_name, idx)
+                            if pos_ms > 3000:
+                                QTimer.singleShot(
+                                    1400,
+                                    lambda ms=pos_ms: self.playback.player.set_time(ms)
+                                    if getattr(self.playback, "player", None) is not None else None,
+                                )
                             self.statusBar().showMessage(
                                 f"📱 Mobil kumanda: '{s.get('title', '')}' PC'de başlatıldı!", 3500)
                             QTimer.singleShot(1200, self._fb_periodic_sync_bg)
@@ -2001,10 +2171,14 @@ class MainWindow(QMainWindow):
         self._really_quit = True
         if hasattr(self, "_fb_push_timer"):
             self._fb_push_timer.stop()
+        if hasattr(self, "_fb_pb_timer"):
+            self._fb_pb_timer.stop()
         if hasattr(self, "_fb_poll_timer"):
             self._fb_poll_timer.stop()
         if hasattr(self, "_fb_cmd_timer"):
             self._fb_cmd_timer.stop()
+        if hasattr(self, "firebase_sync") and self.firebase_sync is not None:
+            self.firebase_sync.close()
         if hasattr(self, "_tg_poll_timer"):
             self._tg_poll_timer.stop()
         if hasattr(self, "connect_server") and self.connect_server is not None:

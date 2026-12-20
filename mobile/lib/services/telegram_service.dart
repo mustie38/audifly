@@ -90,7 +90,11 @@ class TelegramService {
 
   /// PC'deki Audifly'ın sabitlediği `audifly_telegram_index.json` (ve varsa
   /// `audifly_library_backup.json`) dosyasını çekip çalma listelerini kurar.
-  Future<SyncResult> syncFromTelegram(String botToken, String chatId) async {
+  Future<SyncResult> syncFromTelegram(
+    String botToken,
+    String chatId, {
+    Map<String, String>? knownArtists,
+  }) async {
     final token = botToken.trim();
     final cid = chatId.trim();
     if (token.isEmpty || cid.isEmpty) {
@@ -156,11 +160,25 @@ class TelegramService {
         final m = entry.value as Map;
         final fid = m['file_id']?.toString() ?? '';
         if (fid.isEmpty) continue;
-        trackById[entry.key] = AudiflyTrack(
-          trackId: entry.key,
+        final tid = entry.key;
+        final isYt = tid.length == 11 && !tid.startsWith('u_');
+        final rawArtist = (m['artist'] ?? m['uploader'] ?? '').toString().trim();
+        final cachedArtist = (knownArtists?[tid] ?? '').trim();
+        final resolvedArtist =
+            (rawArtist.isNotEmpty && rawArtist != 'Bilinmeyen Sanatçı')
+                ? rawArtist
+                : cachedArtist;
+        trackById[tid] = AudiflyTrack(
+          trackId: tid,
           fileId: fid,
-          title: (m['title'] ?? entry.key).toString(),
+          title: (m['title'] ?? tid).toString(),
+          artist: resolvedArtist,
+          durationSeconds: (m['duration'] as num?)?.toInt() ?? 0,
+          thumbnailUrl: (m['thumbnail']?.toString().trim().isNotEmpty == true)
+              ? m['thumbnail'].toString().trim()
+              : (isYt ? 'https://i.ytimg.com/vi/$tid/hqdefault.jpg' : null),
           sizeBytes: (m['size'] as num?)?.toInt() ?? 0,
+          webpageUrl: isYt ? 'https://www.youtube.com/watch?v=$tid' : null,
         );
       }
 
@@ -190,15 +208,23 @@ class TelegramService {
                     if (ytId == null) continue;
                     final tgEntry = trackById[ytId];
                     if (tgEntry == null) continue;
+                    final rawArtist = (s['uploader'] ?? '').toString().trim();
+                    final bestArtist = (rawArtist.isNotEmpty &&
+                            rawArtist != 'Bilinmeyen Sanatçı')
+                        ? rawArtist
+                        : tgEntry.artist;
                     final enriched = AudiflyTrack(
                       trackId: ytId,
                       fileId: tgEntry.fileId,
                       title: (s['title'] ?? tgEntry.title).toString(),
-                      artist: (s['uploader'] ?? '').toString(),
-                      durationSeconds: (s['duration'] as num?)?.toInt() ?? 0,
-                      thumbnailUrl: s['thumbnail']?.toString(),
+                      artist: bestArtist,
+                      durationSeconds: (s['duration'] as num?)?.toInt() ??
+                          tgEntry.durationSeconds,
+                      thumbnailUrl: (s['thumbnail']?.toString().trim().isNotEmpty == true)
+                          ? s['thumbnail'].toString().trim()
+                          : tgEntry.thumbnailUrl,
                       sizeBytes: tgEntry.sizeBytes,
-                      webpageUrl: url,
+                      webpageUrl: url ?? tgEntry.webpageUrl,
                     );
                     trackById[ytId] = enriched;
                     matched.add(enriched);
@@ -215,7 +241,17 @@ class TelegramService {
         }
       }
 
-      // 2) Her zaman tüm Telegram şarkılarını içeren ana arşiv listesi en başta olsun
+      // 2) Sanatçısı eksik YouTube şarkıları için oEmbed API ile gerçek sanatçı adını doldur
+      await _enrichMissingArtists(trackById);
+      for (int i = 0; i < playlists.length; i++) {
+        final pl = playlists[i];
+        playlists[i] = AudiflyPlaylist(
+          name: pl.name,
+          tracks: pl.tracks.map((t) => trackById[t.trackId] ?? t).toList(),
+        );
+      }
+
+      // 3) Her zaman tüm Telegram şarkılarını içeren ana arşiv listesi en başta olsun
       final allTracks = trackById.values.toList();
       playlists.insert(
         0,
@@ -418,5 +454,54 @@ class TelegramService {
 
   void dispose() {
     _client.close();
+  }
+
+  /// Sanatçı adı boş veya "Bilinmeyen Sanatçı" olan YouTube şarkıları için
+  /// ücretsiz YouTube oEmbed API üzerinden 8'li paralel gruplarla sanatçı adını çeker.
+  Future<void> _enrichMissingArtists(Map<String, AudiflyTrack> trackById) async {
+    final missing = trackById.values
+        .where((t) =>
+            (t.artist.trim().isEmpty || t.artist.trim() == 'Bilinmeyen Sanatçı') &&
+            t.trackId.length == 11 &&
+            !t.trackId.startsWith('u_'))
+        .toList();
+    if (missing.isEmpty) return;
+
+    const batchSize = 8;
+    for (int i = 0; i < missing.length; i += batchSize) {
+      final slice = missing.skip(i).take(batchSize).toList();
+      await Future.wait(slice.map((track) async {
+        try {
+          final uri = Uri.https('www.youtube.com', '/oembed', {
+            'url': 'https://www.youtube.com/watch?v=${track.trackId}',
+            'format': 'json',
+          });
+          final resp = await _client.get(uri).timeout(const Duration(seconds: 5));
+          if (resp.statusCode == 200) {
+            final data = jsonDecode(utf8.decode(resp.bodyBytes));
+            if (data is Map) {
+              var author = (data['author_name'] ?? '').toString().trim();
+              if (author.endsWith(' - Topic')) {
+                author = author.substring(0, author.length - 8).trim();
+              }
+              if (author.isNotEmpty) {
+                trackById[track.trackId] = AudiflyTrack(
+                  trackId: track.trackId,
+                  fileId: track.fileId,
+                  title: track.title,
+                  artist: author,
+                  durationSeconds: track.durationSeconds,
+                  thumbnailUrl: track.thumbnailUrl ??
+                      'https://i.ytimg.com/vi/${track.trackId}/hqdefault.jpg',
+                  sizeBytes: track.sizeBytes,
+                  webpageUrl: track.webpageUrl ??
+                      'https://www.youtube.com/watch?v=${track.trackId}',
+                );
+              }
+            }
+          }
+        } catch (_) {}
+      }));
+    }
   }
 }

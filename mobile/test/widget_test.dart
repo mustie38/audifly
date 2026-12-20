@@ -12,6 +12,7 @@ import 'package:audifly_mobile/services/lyrics_service.dart';
 import 'package:audifly_mobile/services/youtube_search_service.dart';
 import 'package:audifly_mobile/services/radio_service.dart';
 import 'package:audifly_mobile/services/telegram_service.dart';
+import 'package:audifly_mobile/services/update_service.dart';
 
 /// Testlerde gerçek ExoPlayer olmadan AudioController durumunu doğrulayan sahte player.
 class _FakeAudioPlayer implements AudioPlayer {
@@ -23,6 +24,11 @@ class _FakeAudioPlayer implements AudioPlayer {
   AudioSource? lastSource;
   int playCalls = 0;
   int pauseCalls = 0;
+  double lastVolume = 1.0;
+  final bool blockingPlay;
+  Completer<void>? _playCompleter;
+
+  _FakeAudioPlayer({this.blockingPlay = false});
 
   @override
   Stream<PlayerState> get playerStateStream => stateCtrl.stream;
@@ -54,15 +60,23 @@ class _FakeAudioPlayer implements AudioPlayer {
   }
 
   @override
-  Future<void> play() async {
+  Future<void> play() {
     _playing = true;
     playCalls++;
+    if (blockingPlay) {
+      _playCompleter = Completer<void>();
+      return _playCompleter!.future;
+    }
+    return Future<void>.value();
   }
 
   @override
   Future<void> pause() async {
     _playing = false;
     pauseCalls++;
+    if (_playCompleter != null && !_playCompleter!.isCompleted) {
+      _playCompleter!.complete();
+    }
   }
 
   @override
@@ -72,7 +86,9 @@ class _FakeAudioPlayer implements AudioPlayer {
   Future<void> setPitch(double pitch) async {}
 
   @override
-  Future<void> setVolume(double volume) async {}
+  Future<void> setVolume(double volume) async {
+    lastVolume = volume;
+  }
 
   @override
   Future<void> seek(Duration? position, {int? index}) async {}
@@ -259,5 +275,75 @@ void main() {
     expect(items.first.title, 'Deneme Şarkı');
     expect(items.first.artist, 'Deneme Sanatçı');
     expect(items.first.durationText, '3:45');
+  });
+
+  test('togglePlayPause works cleanly with real blocking just_audio play() behavior', () async {
+    SharedPreferences.setMockInitialValues({});
+    final fakePlayer = _FakeAudioPlayer(blockingPlay: true);
+    final ctrl = AudioController(
+      telegramService: _FakeTelegramService(),
+      audioPlayer: fakePlayer,
+    );
+    ctrl.botToken = '123456:TEST_TOK';
+    ctrl.chatId = '-100123';
+
+    const song = AudiflyTrack(
+      trackId: 'mw0_NiA2tx4',
+      fileId: 'FILE_1',
+      title: 'Olur Mu',
+      artist: 'Sanatçı',
+    );
+    await ctrl.playFromPlaylist(const [song], 0);
+    // play() bloklasa bile isLoadingTrack false olmalı!
+    expect(ctrl.isLoadingTrack, isFalse);
+    expect(ctrl.isPlaying, isTrue);
+
+    // Duraklatma çalışmalı ve ses 1.0'a dönmeli
+    await ctrl.togglePlayPause();
+    expect(ctrl.isPlaying, isFalse);
+    expect(fakePlayer.pauseCalls, 1);
+    expect(fakePlayer.lastVolume, 1.0);
+
+    // Devam ettirme çalışmalı ve ses 1.0'a çıkmalı
+    await ctrl.togglePlayPause();
+    expect(ctrl.isPlaying, isTrue);
+    expect(fakePlayer.playCalls, 2);
+    expect(fakePlayer.lastVolume, 1.0);
+
+    ctrl.dispose();
+  });
+
+  test('Duplicate ProcessingState.completed events only advance one track', () async {
+    SharedPreferences.setMockInitialValues({});
+    final fakePlayer = _FakeAudioPlayer(blockingPlay: true);
+    final ctrl = AudioController(
+      telegramService: _FakeTelegramService(),
+      audioPlayer: fakePlayer,
+    );
+    ctrl.botToken = '123456:TEST_TOK';
+    ctrl.chatId = '-100123';
+
+    const tracks = [
+      AudiflyTrack(trackId: 't1', fileId: 'F1', title: 'Birinci'),
+      AudiflyTrack(trackId: 't2', fileId: 'F2', title: 'İkinci'),
+      AudiflyTrack(trackId: 't3', fileId: 'F3', title: 'Üçüncü'),
+    ];
+    await ctrl.playFromPlaylist(tracks, 0);
+    expect(ctrl.currentTrack?.trackId, 't1');
+
+    // Aynı şarkı bitiminde arka arkaya 2 completed olayı gelirse sadece t2'ye geçmeli (t3'e atlamamalı)
+    fakePlayer.stateCtrl.add(PlayerState(true, ProcessingState.completed));
+    fakePlayer.stateCtrl.add(PlayerState(false, ProcessingState.completed));
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(ctrl.currentTrack?.trackId, 't2');
+
+    ctrl.dispose();
+  });
+
+  test('MobileUpdateService.isNewerVersion compares semver cleanly', () {
+    expect(MobileUpdateService.isNewerVersion('1.1.1', '1.1.2'), isTrue);
+    expect(MobileUpdateService.isNewerVersion('1.1.1', '1.2.0'), isTrue);
+    expect(MobileUpdateService.isNewerVersion('1.1.1', '1.1.1'), isFalse);
+    expect(MobileUpdateService.isNewerVersion('1.2.0', '1.1.9'), isFalse);
   });
 }

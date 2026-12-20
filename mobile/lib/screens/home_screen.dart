@@ -9,6 +9,7 @@ import '../services/youtube_search_service.dart';
 import '../widgets/neon_visualizer.dart';
 import 'artist_screen.dart';
 import 'car_mode_screen.dart';
+import 'listen_room_screen.dart';
 import 'profile_screen.dart';
 import 'radio_tab.dart';
 import 'settings_screen.dart';
@@ -27,7 +28,10 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   final TextEditingController _searchCtrl = TextEditingController();
+  final TextEditingController _artistSearchCtrl = TextEditingController();
   String _query = '';
+  String _artistQuery = '';
+  bool _artistSortAZ = false;
   _TrackSort _sort = _TrackSort.original;
   int _navIndex = 0; // 0: Kütüphane, 1: Sanatçılar, 2: İstatistikler
 
@@ -41,6 +45,7 @@ class _HomeScreenState extends State<HomeScreen> {
   void dispose() {
     widget.controller.removeListener(_onChanged);
     _searchCtrl.dispose();
+    _artistSearchCtrl.dispose();
     super.dispose();
   }
 
@@ -157,46 +162,187 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _showSendLinkDialog() async {
     final linkCtrl = TextEditingController();
+    final plNames = widget.controller.customPlaylists.keys.toList();
+    String selectedPl = '';
     final sent = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF161622),
-        title: const Text('📲 Gruba YouTube Linki Gönder'),
-        content: TextField(
-          controller: linkCtrl,
-          autofocus: true,
-          decoration: const InputDecoration(
-            hintText: 'https://youtu.be/... veya playlist linki',
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          backgroundColor: const Color(0xFF161622),
+          title: const Text('📲 PC\'ye YouTube Linki Gönder'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: linkCtrl,
+                autofocus: true,
+                decoration: const InputDecoration(
+                  hintText: 'https://youtu.be/... veya playlist linki',
+                ),
+              ),
+              if (plNames.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  initialValue: selectedPl,
+                  dropdownColor: const Color(0xFF1E1E2E),
+                  decoration: const InputDecoration(
+                    labelText: 'Hedef Çalma Listesi',
+                    isDense: true,
+                    border: OutlineInputBorder(),
+                  ),
+                  items: [
+                    const DropdownMenuItem(
+                      value: '',
+                      child: Text('Varsayılan PC Listesi'),
+                    ),
+                    for (final name in plNames)
+                      DropdownMenuItem(value: name, child: Text('📂 $name')),
+                  ],
+                  onChanged: (v) => setDlg(() => selectedPl = v ?? ''),
+                ),
+              ],
+            ],
           ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('İptal'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Gönder'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('İptal'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Gönder'),
-          ),
-        ],
       ),
     );
     if (sent == true && linkCtrl.text.trim().isNotEmpty) {
-      final ok = await widget.controller.telegram.sendLinkToGroup(
-        widget.controller.botToken,
-        widget.controller.chatId,
+      final ok = await widget.controller.sendYouTubeLinkToPc(
         linkCtrl.text.trim(),
+        targetPlaylist: selectedPl.isEmpty ? null : selectedPl,
       );
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(ok
-              ? '✈️ Link gruba gönderildi — PC Audifly otomatik ekleyip yükleyecek!'
+              ? '📲 Link kuyruğa eklendi — PC Audifly açılınca otomatik ekleyip yükleyecek!'
               : '🔴 Gönderilemedi. Ayarları kontrol et.'),
         ),
       );
     }
     linkCtrl.dispose();
+  }
+
+  void _showPcVolumeSheet() {
+    final ctrl = widget.controller;
+    double vol = 80;
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: const Color(0xFF141422),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheet) => Padding(
+          padding: const EdgeInsets.fromLTRB(20, 18, 20, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.volume_up_rounded, color: ctrl.theme.accentLight),
+                  const SizedBox(width: 8),
+                  const Expanded(
+                    child: Text(
+                      '🖥️ PC Ses Seviyesi',
+                      style:
+                          TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                  Text(
+                    '%${vol.round()}',
+                    style: const TextStyle(
+                        fontWeight: FontWeight.bold, color: Colors.white70),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Slider(
+                min: 0,
+                max: 100,
+                divisions: 20,
+                value: vol,
+                activeColor: ctrl.theme.accent,
+                onChanged: (v) => setSheet(() => vol = v),
+                onChangeEnd: (v) => ctrl.sendPcCommand(
+                  'volume',
+                  volume: v.round(),
+                  label: 'Ses %${v.round()}',
+                ),
+              ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: [
+                  for (final preset in const [0, 30, 60, 100])
+                    ActionChip(
+                      label: Text(preset == 0 ? '🔇 Sessiz' : '%$preset'),
+                      onPressed: () {
+                        setSheet(() => vol = preset.toDouble());
+                        ctrl.sendPcCommand(
+                          'volume',
+                          volume: preset,
+                          label: 'Ses %$preset',
+                        );
+                      },
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _showPendingInboxDialog() {
+    final ctrl = widget.controller;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF161622),
+        title: Text('📥 PC\'yi Bekleyen İstekler (${ctrl.pendingInboxUrls.length})'),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: ListView.builder(
+            shrinkWrap: true,
+            itemCount: ctrl.pendingInboxUrls.length,
+            itemBuilder: (_, i) => Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Text(
+                '• ${ctrl.pendingInboxUrls[i]}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 12, color: Colors.white70),
+              ),
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              ctrl.clearPendingInbox();
+            },
+            child: const Text('Temizle', style: TextStyle(color: Colors.redAccent)),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Tamam'),
+          ),
+        ],
+      ),
+    );
   }
 
   void _openYouTubeSearchSheet() {
@@ -428,14 +574,20 @@ class _HomeScreenState extends State<HomeScreen> {
                   builder: (_) => ProfileScreen(controller: ctrl),
                 ),
               ),
-              child: CircleAvatar(
-                radius: 15,
-                backgroundColor: parseHexColor(ctrl.profileAvatarColor),
-                child: Text(
-                  ctrl.profileAvatarEmoji,
-                  style: const TextStyle(fontSize: 15),
-                ),
-              ),
+              child: Builder(builder: (_) {
+                final bytes = decodeAvatarPhotoBytes(ctrl.profileAvatarPhoto);
+                return CircleAvatar(
+                  radius: 15,
+                  backgroundColor: parseHexColor(ctrl.profileAvatarColor),
+                  backgroundImage: bytes != null ? MemoryImage(bytes) : null,
+                  child: bytes == null
+                      ? Text(
+                          ctrl.profileAvatarEmoji,
+                          style: const TextStyle(fontSize: 15),
+                        )
+                      : null,
+                );
+              }),
             ),
             const SizedBox(width: 10),
             const Text('Audifly', style: TextStyle(fontWeight: FontWeight.w800)),
@@ -443,19 +595,29 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
         actions: [
           IconButton(
+            tooltip: 'Birlikte Dinle Odası',
+            icon: const Icon(Icons.groups_rounded),
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) => ListenRoomScreen(controller: ctrl),
+              ),
+            ),
+          ),
+          IconButton(
             tooltip: 'Araba Modu',
             icon: const Icon(Icons.directions_car_outlined),
             onPressed: _openCarMode,
           ),
-          if (ctrl.isConfigured)
+          if (ctrl.isConfigured || ctrl.isFirebaseSignedIn)
             IconButton(
               tooltip: 'YouTube\'da Şarkı Ara',
               icon: const Icon(Icons.travel_explore),
               onPressed: _openYouTubeSearchSheet,
             ),
-          if (ctrl.isConfigured)
+          if (ctrl.isConfigured || ctrl.isFirebaseSignedIn)
             IconButton(
-              tooltip: 'Gruba YouTube Linki Gönder',
+              tooltip: 'PC\'ye YouTube Linki Gönder',
               icon: const Icon(Icons.add_link),
               onPressed: _showSendLinkDialog,
             ),
@@ -590,6 +752,79 @@ class _HomeScreenState extends State<HomeScreen> {
                 ],
               ),
             ),
+            if (ctrl.availableUpdate != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+                child: Material(
+                  color: const Color(0xFF065F46),
+                  borderRadius: BorderRadius.circular(12),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: () => ctrl
+                        .openExternalUrl(ctrl.availableUpdate!.downloadUrl),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 8),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.system_update_rounded,
+                              size: 18, color: Colors.white),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Yeni sürüm hazır: v${ctrl.availableUpdate!.latestVersion}',
+                              style: const TextStyle(
+                                  fontSize: 12.5, fontWeight: FontWeight.bold),
+                            ),
+                          ),
+                          const Text(
+                            'İndir ⬇',
+                            style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.amberAccent),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            if (ctrl.pendingInboxUrls.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+                child: Material(
+                  color: const Color(0xFF1E293B),
+                  borderRadius: BorderRadius.circular(12),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: _showPendingInboxDialog,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 8),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.hourglass_top_rounded,
+                              size: 16, color: Color(0xFF38BDF8)),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'PC\'yi bekleyen ${ctrl.pendingInboxUrls.length} şarkı isteği var',
+                              style: const TextStyle(
+                                  fontSize: 12, fontWeight: FontWeight.w600),
+                            ),
+                          ),
+                          const Text(
+                            'Gör',
+                            style: TextStyle(
+                                fontSize: 11.5, color: Color(0xFF38BDF8)),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             if (ctrl.remotePlayback != null)
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
@@ -680,6 +915,13 @@ class _HomeScreenState extends State<HomeScreen> {
                             onPressed: () => ctrl.sendPcCommand('next',
                                 label: 'Sonraki şarkı'),
                           ),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            iconSize: 19,
+                            tooltip: 'PC Ses Seviyesi',
+                            icon: const Icon(Icons.volume_up_rounded),
+                            onPressed: _showPcVolumeSheet,
+                          ),
                         ],
                       ),
                     ],
@@ -735,7 +977,7 @@ class _HomeScreenState extends State<HomeScreen> {
                               label: const Text('Karışık Çal'),
                             ),
                           ),
-                          const SizedBox(width: 10),
+                          const SizedBox(width: 8),
                           Expanded(
                             child: OutlinedButton.icon(
                               onPressed: () =>
@@ -743,8 +985,32 @@ class _HomeScreenState extends State<HomeScreen> {
                               icon: const Icon(
                                   Icons.download_for_offline_outlined,
                                   size: 18),
-                              label: const Text('Çevrimdışı İndir'),
+                              label: const Text('İndir'),
                             ),
+                          ),
+                          const SizedBox(width: 6),
+                          IconButton(
+                            tooltip: 'Listeyi Panoya Kopyala / Paylaş',
+                            icon: const Icon(Icons.share_outlined, size: 20),
+                            onPressed: () {
+                              final plTitle =
+                                  ctrl.activePlaylist?.name ?? 'Audifly Listesi';
+                              final lines = <String>[
+                                '🎵 $plTitle (${filtered.length} şarkı)',
+                                '',
+                                for (int i = 0; i < filtered.length; i++)
+                                  '${i + 1}. ${filtered[i].artist.isNotEmpty ? "${filtered[i].artist} - " : ""}${filtered[i].title}'
+                                      '${filtered[i].webpageUrl != null ? " (${filtered[i].webpageUrl})" : ""}',
+                              ];
+                              Clipboard.setData(
+                                  ClipboardData(text: lines.join('\n')));
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(
+                                      '📋 "$plTitle" (${filtered.length} şarkı) panoya kopyalandı!'),
+                                ),
+                              );
+                            },
                           ),
                         ],
                       ),
@@ -779,6 +1045,9 @@ class _HomeScreenState extends State<HomeScreen> {
                     onRefresh: () async {
                       if (ctrl.isConfigured) {
                         await ctrl.syncFromTelegram();
+                      }
+                      if (ctrl.isFirebaseSignedIn) {
+                        await ctrl.syncWithFirebase(silent: true);
                       }
                     },
                     child: ListView.builder(
@@ -898,42 +1167,103 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget _buildArtistsTab(AudioController ctrl) {
-    final artists = ctrl.allArtistsSummary;
-    if (artists.isEmpty) {
+    final allArtists = ctrl.allArtistsSummary;
+    if (allArtists.isEmpty) {
       return const Center(
         child: Text(
-          'Henüz sanatçı bilgisi yok.\nPC\'den listelerini yedekleyip senkronize edince burada görünür.',
+          'Henüz sanatçı bilgisi yok.\nSağ üstten 🔄 Senkronize Et\'e basınca sanatçılar otomatik dolar.',
           textAlign: TextAlign.center,
           style: TextStyle(color: Colors.white54),
         ),
       );
     }
-    return ListView.builder(
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      itemCount: artists.length,
-      itemBuilder: (_, i) {
-        final item = artists[i];
-        return ListTile(
-          leading: CircleAvatar(
-            backgroundColor: ctrl.theme.surface,
-            backgroundImage:
-                (item.thumb != null && item.thumb!.startsWith('http'))
-                    ? NetworkImage(item.thumb!)
-                    : null,
-            child: (item.thumb == null || !item.thumb!.startsWith('http'))
-                ? Icon(Icons.person, color: ctrl.theme.accentLight)
-                : null,
+    final filtered = (_artistQuery.isEmpty
+            ? allArtists
+            : allArtists
+                .where((a) => a.artist.toLowerCase().contains(_artistQuery))
+                .toList())
+        .toList();
+    if (_artistSortAZ) {
+      filtered.sort(
+          (a, b) => a.artist.toLowerCase().compareTo(b.artist.toLowerCase()));
+    }
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 8, 4),
+          child: Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _artistSearchCtrl,
+                  onChanged: (v) =>
+                      setState(() => _artistQuery = v.trim().toLowerCase()),
+                  decoration: InputDecoration(
+                    hintText: 'Sanatçı ara (${allArtists.length})…',
+                    prefixIcon: const Icon(Icons.search, size: 20),
+                    suffixIcon: _artistQuery.isNotEmpty
+                        ? IconButton(
+                            icon: const Icon(Icons.close, size: 18),
+                            onPressed: () {
+                              _artistSearchCtrl.clear();
+                              setState(() => _artistQuery = '');
+                            },
+                          )
+                        : null,
+                    isDense: true,
+                    filled: true,
+                    fillColor: const Color(0xFF161622),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
+              ),
+              IconButton(
+                tooltip: _artistSortAZ ? 'Şarkı Sayısına Göre' : 'A → Z Sırala',
+                icon: Icon(
+                  _artistSortAZ ? Icons.sort_by_alpha : Icons.bar_chart_rounded,
+                  color: _artistSortAZ ? ctrl.theme.accentLight : Colors.white70,
+                ),
+                onPressed: () =>
+                    setState(() => _artistSortAZ = !_artistSortAZ),
+              ),
+            ],
           ),
-          title: Text(item.artist,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontWeight: FontWeight.w600)),
-          subtitle: Text('${item.count} şarkı',
-              style: const TextStyle(color: Colors.white54, fontSize: 12)),
-          trailing: const Icon(Icons.chevron_right, color: Colors.white38),
-          onTap: () => _openArtist(item.artist),
-        );
-      },
+        ),
+        Expanded(
+          child: ListView.builder(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            itemCount: filtered.length,
+            itemBuilder: (_, i) {
+              final item = filtered[i];
+              return ListTile(
+                leading: CircleAvatar(
+                  backgroundColor: ctrl.theme.surface,
+                  backgroundImage:
+                      (item.thumb != null && item.thumb!.startsWith('http'))
+                          ? NetworkImage(item.thumb!)
+                          : null,
+                  child: (item.thumb == null || !item.thumb!.startsWith('http'))
+                      ? Icon(Icons.person, color: ctrl.theme.accentLight)
+                      : null,
+                ),
+                title: Text(item.artist,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontWeight: FontWeight.w600)),
+                subtitle: Text('${item.count} şarkı',
+                    style:
+                        const TextStyle(color: Colors.white54, fontSize: 12)),
+                trailing:
+                    const Icon(Icons.chevron_right, color: Colors.white38),
+                onTap: () => _openArtist(item.artist),
+              );
+            },
+          ),
+        ),
+      ],
     );
   }
 
@@ -1729,51 +2059,72 @@ class _NowPlayingSheet extends StatelessWidget {
                     ),
                   ),
                 const SizedBox(height: 12),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                  children: [
-                    if (!isRadio)
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      if (!isRadio) ...[
+                        _ToolPill(
+                          icon: Icons.lyrics_outlined,
+                          label: 'Sözler',
+                          active: false,
+                          onTap: () => _openLyricsSheet(context, track),
+                        ),
+                        const SizedBox(width: 8),
+                      ],
+                      if (!isRadio && controller.isFirebaseSignedIn) ...[
+                        _ToolPill(
+                          icon: Icons.computer,
+                          label: 'PC\'ye Aktar',
+                          active: false,
+                          onTap: () {
+                            controller.handoffCurrentTrackToPc();
+                            Navigator.pop(context);
+                          },
+                        ),
+                        const SizedBox(width: 8),
+                      ],
                       _ToolPill(
-                        icon: Icons.lyrics_outlined,
-                        label: 'Sözler',
-                        active: false,
-                        onTap: () => _openLyricsSheet(context, track),
+                        icon: Icons.equalizer,
+                        label: 'EQ',
+                        active: controller.eqEnabled ||
+                            controller.loudnessBoostDb > 0.1,
+                        onTap: () => _openEqualizerSheet(context),
                       ),
-                    _ToolPill(
-                      icon: Icons.equalizer,
-                      label: 'EQ',
-                      active: controller.eqEnabled ||
-                          controller.loudnessBoostDb > 0.1,
-                      onTap: () => _openEqualizerSheet(context),
-                    ),
-                    if (!isRadio)
+                      const SizedBox(width: 8),
+                      if (!isRadio) ...[
+                        _ToolPill(
+                          icon: Icons.speed,
+                          label: controller.speedMode == AudiflySpeedMode.normal
+                              ? 'Hız'
+                              : '${controller.speedMode.speed}x',
+                          active: controller.speedMode != AudiflySpeedMode.normal,
+                          onTap: () => _openSpeedPicker(context),
+                        ),
+                        const SizedBox(width: 8),
+                      ],
                       _ToolPill(
-                        icon: Icons.speed,
-                        label: controller.speedMode == AudiflySpeedMode.normal
-                            ? 'Hız'
-                            : '${controller.speedMode.speed}x',
-                        active: controller.speedMode != AudiflySpeedMode.normal,
-                        onTap: () => _openSpeedPicker(context),
+                        icon: Icons.bedtime_outlined,
+                        label: sleepRem != null
+                            ? formatDuration(sleepRem)
+                            : (controller.sleepAfterCurrentTrack
+                                ? 'Sonunda'
+                                : 'Uyku'),
+                        active: controller.hasSleepTimer,
+                        onTap: () => _openSleepPicker(context),
                       ),
-                    _ToolPill(
-                      icon: Icons.bedtime_outlined,
-                      label: sleepRem != null
-                          ? formatDuration(sleepRem)
-                          : (controller.sleepAfterCurrentTrack
-                              ? 'Sonunda'
-                              : 'Uyku'),
-                      active: controller.hasSleepTimer,
-                      onTap: () => _openSleepPicker(context),
-                    ),
-                    _ToolPill(
-                      icon: Icons.queue_music,
-                      label: controller.upNextQueue.isEmpty
-                          ? 'Sıra'
-                          : 'Sıra (${controller.upNextQueue.length})',
-                      active: controller.upNextQueue.isNotEmpty,
-                      onTap: () => _openQueueSheet(context),
-                    ),
-                  ],
+                      const SizedBox(width: 8),
+                      _ToolPill(
+                        icon: Icons.queue_music,
+                        label: controller.upNextQueue.isEmpty
+                            ? 'Sıra'
+                            : 'Sıra (${controller.upNextQueue.length})',
+                        active: controller.upNextQueue.isNotEmpty,
+                        onTap: () => _openQueueSheet(context),
+                      ),
+                    ],
+                  ),
                 ),
               ],
             ),
@@ -2181,6 +2532,7 @@ class _YouTubeSearchSheetState extends State<_YouTubeSearchSheet> {
   List<YouTubeSearchResult> _results = const [];
   final Set<String> _sentIds = {};
   bool _loading = false;
+  String _selectedPlaylist = '';
   String _hint = 'YouTube\'da şarkı veya sanatçı ara…';
 
   @override
@@ -2206,20 +2558,20 @@ class _YouTubeSearchSheetState extends State<_YouTubeSearchSheet> {
   }
 
   Future<void> _sendToLibrary(YouTubeSearchResult item) async {
-    final ok = await widget.controller.telegram.sendLinkToGroup(
-      widget.controller.botToken,
-      widget.controller.chatId,
+    final ok = await widget.controller.sendYouTubeLinkToPc(
       item.webpageUrl,
+      targetPlaylist: _selectedPlaylist.isEmpty ? null : _selectedPlaylist,
     );
     if (!mounted) return;
     if (ok) {
       setState(() => _sentIds.add(item.videoId));
     }
+    final plNote = _selectedPlaylist.isNotEmpty ? ' ("$_selectedPlaylist")' : '';
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(ok
-            ? '✈️ "${item.title}" Telegram\'a gönderildi — PC Audifly otomatik ekleyip yükleyecek!'
-            : '🔴 Gönderilemedi. Telegram ayarlarını kontrol et.'),
+            ? '📲 "${item.title}"$plNote kuyruğa eklendi — PC otomatik ekleyip yükleyecek!'
+            : '🔴 Gönderilemedi. Ayarları kontrol et.'),
       ),
     );
   }
@@ -2287,6 +2639,28 @@ class _YouTubeSearchSheetState extends State<_YouTubeSearchSheet> {
             ),
           ),
           const SizedBox(height: 8),
+          if (ctrl.customPlaylists.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+              child: DropdownButtonFormField<String>(
+                initialValue: _selectedPlaylist,
+                dropdownColor: const Color(0xFF1E1E2E),
+                decoration: const InputDecoration(
+                  labelText: 'Eklenecek Hedef Liste',
+                  isDense: true,
+                  border: OutlineInputBorder(),
+                ),
+                items: [
+                  const DropdownMenuItem(
+                    value: '',
+                    child: Text('Varsayılan PC Listesi'),
+                  ),
+                  for (final name in ctrl.customPlaylists.keys)
+                    DropdownMenuItem(value: name, child: Text('📂 $name')),
+                ],
+                onChanged: (v) => setState(() => _selectedPlaylist = v ?? ''),
+              ),
+            ),
           if (_loading)
             const Padding(
               padding: EdgeInsets.all(24),

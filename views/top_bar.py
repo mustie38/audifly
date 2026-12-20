@@ -32,6 +32,7 @@ class TopBar(QFrame):
     wrappedRequested = Signal()
     paletteRequested = Signal()
     connectRequested = Signal()
+    profileRequested = Signal()
 
     def __init__(self, username: str = "", parent=None):
         super().__init__(parent)
@@ -124,32 +125,66 @@ class TopBar(QFrame):
         self.panel_btn.setVisible(False)
         row.addWidget(self.panel_btn)
 
-        # --- Tıklanabilir Profil Avatarı ---
-        self.avatar = QPushButton((username[:1] or "M").upper())
+        # --- Tıklanabilir Profil Avatarı (M harfi yerine profil emojisi + rengi) ---
+        self.avatar = QPushButton("🎧")
         self.avatar.setObjectName("Avatar")
-        self.avatar.setFixedSize(34, 34)
+        self.avatar.setFixedSize(36, 36)
         self.avatar.setCursor(Qt.PointingHandCursor)
-        self.avatar.setToolTip(f"{username or 'Kullanıcı'} — Profil & Hızlı Menü")
+        self.avatar.setToolTip(f"{username or 'Profilim'} — Profili Aç (sağ tık: hızlı menü)")
+        self.avatar.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.avatar.customContextMenuRequested.connect(lambda _p: self._show_profile_menu())
         avatar_font = QFont()
-        avatar_font.setBold(True)
+        avatar_font.setPointSize(13)
         self.avatar.setFont(avatar_font)
         avatar_shadow = QGraphicsDropShadowEffect(self.avatar)
         avatar_shadow.setBlurRadius(16)
         avatar_shadow.setOffset(0, 3)
         avatar_shadow.setColor(QColor(0, 0, 0, 100))
         self.avatar.setGraphicsEffect(avatar_shadow)
-        self.avatar.clicked.connect(self._show_profile_menu)
+        self.avatar.clicked.connect(self.profileRequested.emit)
         row.addWidget(self.avatar)
+
+    def set_profile_appearance(
+        self,
+        emoji: str = "🎧",
+        color: str = "#FF7A3D",
+        display_name: str = "",
+        photo_b64: str = "",
+    ):
+        from PySide6.QtGui import QIcon
+        from mustiefly_qt.views.profile_view import circular_pixmap_from_b64
+
+        em = (emoji or "🎧").strip()
+        col = (color or "#FF7A3D").strip()
+        pm = circular_pixmap_from_b64(photo_b64, 32) if photo_b64 else None
+        if pm is not None:
+            self.avatar.setText("")
+            self.avatar.setIcon(QIcon(pm))
+            self.avatar.setIconSize(QSize(32, 32))
+        else:
+            self.avatar.setIcon(QIcon())
+            self.avatar.setText(em)
+        self.avatar.setStyleSheet(
+            f"QPushButton#Avatar {{ background: {col}; color: #ffffff; border: 2px solid rgba(255,255,255,0.22); "
+            f"border-radius: 18px; font-size: 16px; padding: 0; }}"
+            f"QPushButton#Avatar:hover {{ border-color: #ffffff; }}"
+        )
+        if display_name:
+            self.avatar.setToolTip(f"{display_name} — Profili Aç (sağ tık: hızlı menü)")
 
     def _show_profile_menu(self):
         menu = QMenu(self)
+        prof_act = menu.addAction("👤  Profilim")
+        menu.addSeparator()
         stats_act = menu.addAction("📊  Dinleme İstatistikleri")
         wrapped_act = menu.addAction("🎁  Müzik Özeti (Wrapped)")
         palette_act = menu.addAction("⚡  Spotlight & Komut Paleti (Ctrl+K)")
         menu.addSeparator()
         settings_act = menu.addAction("⚙  Ayarlar")
         chosen = menu.exec(self.avatar.mapToGlobal(self.avatar.rect().bottomRight()))
-        if chosen == stats_act:
+        if chosen == prof_act:
+            self.profileRequested.emit()
+        elif chosen == stats_act:
             self.statsRequested.emit()
         elif chosen == wrapped_act:
             self.wrappedRequested.emit()

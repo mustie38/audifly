@@ -1,7 +1,12 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 
 import '../services/audio_controller.dart';
+import 'listen_room_screen.dart';
 import 'settings_screen.dart';
+import 'wrapped_screen.dart';
 
 const List<String> kAvatarEmojis = [
   '🎧', '🚀', '🔥', '🪐', '🎵', '🐺', '👑', '⚡',
@@ -18,6 +23,17 @@ Color parseHexColor(String hex, {Color fallback = const Color(0xFFFF7A3D)}) {
     if (v != null) return Color(v);
   }
   return fallback;
+}
+
+Uint8List? decodeAvatarPhotoBytes(String dataUri) {
+  final raw = dataUri.trim();
+  if (raw.isEmpty) return null;
+  final payload = raw.contains(',') ? raw.split(',').last : raw;
+  try {
+    return base64Decode(payload);
+  } catch (_) {
+    return null;
+  }
 }
 
 class ProfileScreen extends StatefulWidget {
@@ -49,6 +65,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
   void _openEditSheet() {
     final ctrl = widget.controller;
+    final usernameCtrl = TextEditingController(text: ctrl.firebaseUsername);
     final nameCtrl = TextEditingController(
       text: ctrl.profileDisplayName.isNotEmpty
           ? ctrl.profileDisplayName
@@ -57,6 +74,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
     final bioCtrl = TextEditingController(text: ctrl.profileBio);
     var emoji = ctrl.profileAvatarEmoji;
     var colorHex = ctrl.profileAvatarColor;
+    var photoB64 = ctrl.profileAvatarPhoto;
+    var usernameErr = '';
 
     showModalBottomSheet(
       context: context,
@@ -83,6 +102,19 @@ class _ProfileScreenState extends State<ProfileScreen> {
                   style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
                 ),
                 const SizedBox(height: 14),
+                if (ctrl.isFirebaseSignedIn && ctrl.firebaseUsername.isEmpty) ...[
+                  TextField(
+                    controller: usernameCtrl,
+                    maxLength: 32,
+                    decoration: InputDecoration(
+                      labelText: 'Kullanıcı Adı (@)',
+                      hintText: 'ör. mustiefly',
+                      errorText: usernameErr.isEmpty ? null : usernameErr,
+                      border: const OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                ],
                 TextField(
                   controller: nameCtrl,
                   maxLength: 60,
@@ -102,6 +134,32 @@ class _ProfileScreenState extends State<ProfileScreen> {
                   ),
                 ),
                 const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () async {
+                          final picked = await ctrl.pickAvatarPhotoFromGallery();
+                          if (picked != null && picked.isNotEmpty) {
+                            setSheetState(() => photoB64 = picked);
+                          }
+                        },
+                        icon: const Icon(Icons.photo_library_outlined, size: 18),
+                        label: const Text('Galeriden Fotoğraf'),
+                      ),
+                    ),
+                    if (photoB64.isNotEmpty) ...[
+                      const SizedBox(width: 8),
+                      IconButton(
+                        tooltip: 'Fotoğrafı Kaldır',
+                        icon: const Icon(Icons.delete_outline,
+                            color: Colors.redAccent),
+                        onPressed: () => setSheetState(() => photoB64 = ''),
+                      ),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 10),
                 const Text('Avatar', style: TextStyle(fontWeight: FontWeight.w600)),
                 const SizedBox(height: 6),
                 Wrap(
@@ -163,11 +221,23 @@ class _ProfileScreenState extends State<ProfileScreen> {
                   width: double.infinity,
                   child: FilledButton.icon(
                     onPressed: () async {
+                      if (ctrl.isFirebaseSignedIn &&
+                          ctrl.firebaseUsername.isEmpty &&
+                          usernameCtrl.text.trim().isNotEmpty) {
+                        final ok = await ctrl.setFirebaseUsername(usernameCtrl.text);
+                        if (!ok) {
+                          setSheetState(() {
+                            usernameErr = '3-32 karakter (harf, rakam, ., _, -)';
+                          });
+                          return;
+                        }
+                      }
                       await ctrl.updateProfile(
                         displayName: nameCtrl.text,
                         bio: bioCtrl.text,
                         avatarEmoji: emoji,
                         avatarColor: colorHex,
+                        avatarPhoto: photoB64,
                       );
                       if (ctx.mounted) Navigator.pop(ctx);
                     },
@@ -181,6 +251,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
         ),
       ),
     ).whenComplete(() {
+      usernameCtrl.dispose();
       nameCtrl.dispose();
       bioCtrl.dispose();
     });
@@ -220,14 +291,20 @@ class _ProfileScreenState extends State<ProfileScreen> {
             ),
             child: Column(
               children: [
-                CircleAvatar(
-                  radius: 44,
-                  backgroundColor: avatarBg,
-                  child: Text(
-                    ctrl.profileAvatarEmoji,
-                    style: const TextStyle(fontSize: 40),
-                  ),
-                ),
+                Builder(builder: (_) {
+                  final bytes = decodeAvatarPhotoBytes(ctrl.profileAvatarPhoto);
+                  return CircleAvatar(
+                    radius: 44,
+                    backgroundColor: avatarBg,
+                    backgroundImage: bytes != null ? MemoryImage(bytes) : null,
+                    child: bytes == null
+                        ? Text(
+                            ctrl.profileAvatarEmoji,
+                            style: const TextStyle(fontSize: 40),
+                          )
+                        : null,
+                  );
+                }),
                 const SizedBox(height: 12),
                 Text(
                   displayName,
@@ -315,6 +392,36 @@ class _ProfileScreenState extends State<ProfileScreen> {
               _StatBox('📂 Özel Listeler', '${ctrl.customPlaylists.length}',
                   ctrl.theme.surface),
               _StatBox('🔥 Toplam Dinlenme', '$totalPlays', ctrl.theme.surface),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Expanded(
+                child: FilledButton.tonalIcon(
+                  onPressed: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => WrappedScreen(controller: ctrl),
+                    ),
+                  ),
+                  icon: const Icon(Icons.auto_awesome),
+                  label: const Text('Audifly Wrapped'),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => ListenRoomScreen(controller: ctrl),
+                    ),
+                  ),
+                  icon: const Icon(Icons.groups_rounded),
+                  label: const Text('Birlikte Dinle'),
+                ),
+              ),
             ],
           ),
         ],

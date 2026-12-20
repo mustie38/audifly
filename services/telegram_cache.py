@@ -412,6 +412,11 @@ class TelegramCacheService:
                             updated += 1
         if updated > 0:
             self._save_index()
+            if not self._closed:
+                try:
+                    self.backup_index_to_telegram()
+                except Exception:
+                    pass
         return updated
 
     def export_index_as_songs(self) -> list[dict]:

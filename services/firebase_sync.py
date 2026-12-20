@@ -162,6 +162,13 @@ class FirebaseSyncService:
         self.enabled: bool = False
         self._lock = threading.Lock()
         self._last_pushed_library_ts: int = 0
+        self._session = requests.Session()
+
+    def close(self) -> None:
+        try:
+            self._session.close()
+        except Exception:
+            pass
 
     def configure(
         self,
@@ -263,8 +270,11 @@ class FirebaseSyncService:
                     self.send_response(404)
                     self.end_headers()
 
+        class _ReusableHTTPServer(HTTPServer):
+            allow_reuse_address = True
+
         try:
-            server = HTTPServer(("127.0.0.1", _GOOGLE_REDIRECT_PORT), _Handler)
+            server = _ReusableHTTPServer(("127.0.0.1", _GOOGLE_REDIRECT_PORT), _Handler)
             server.timeout = 1.0
         except OSError as e:
             return False, f"Yerel port ({_GOOGLE_REDIRECT_PORT}) açılamadı: {e}", {}
@@ -334,7 +344,7 @@ class FirebaseSyncService:
         if not em or not pw:
             return False, "E-posta ve şifre gerekli.", {}
         try:
-            resp = requests.post(
+            resp = self._session.post(
                 f"{_IDENTITY_BASE}/{endpoint}",
                 params={"key": self.api_key},
                 json={"email": em, "password": pw, "returnSecureToken": True},
@@ -374,7 +384,7 @@ class FirebaseSyncService:
         if not rt:
             return None
         try:
-            resp = requests.post(
+            resp = self._session.post(
                 _TOKEN_URL,
                 params={"key": api_key},
                 data={"grant_type": "refresh_token", "refresh_token": rt},
@@ -414,7 +424,7 @@ class FirebaseSyncService:
         if not token:
             return None
         try:
-            resp = requests.get(
+            resp = self._session.get(
                 self._doc_url(doc_id),
                 headers={"Authorization": f"Bearer {token}"},
                 timeout=_HTTP_TIMEOUT,
@@ -449,7 +459,7 @@ class FirebaseSyncService:
             return False
         body = _dict_to_doc(payload)
         try:
-            resp = requests.patch(
+            resp = self._session.patch(
                 self._doc_url(doc_id),
                 headers={"Authorization": f"Bearer {token}"},
                 json=body,
@@ -594,6 +604,7 @@ class FirebaseSyncService:
         bio: str = "",
         avatar_emoji: str = "",
         avatar_color: str = "",
+        avatar_photo: str = "",
         telegram_bot_token: str = "",
         telegram_chat_id: str = "",
     ) -> bool:
@@ -620,6 +631,9 @@ class FirebaseSyncService:
         ac = _clamp_str(avatar_color, 16)
         if ac:
             payload["avatarColor"] = ac
+        ap = (avatar_photo or "").strip()
+        if ap and len(ap) <= 35000:
+            payload["avatarPhoto"] = ap
         tg_tok = _clamp_str(telegram_bot_token, 200)
         if tg_tok:
             payload["telegramBotToken"] = tg_tok
@@ -662,6 +676,83 @@ class FirebaseSyncService:
         if not self.is_active:
             return None
         return self._get_doc("command")
+
+    # ------------------------------------------------------------------
+    # Çevrimdışı Link Kutusu (inbox: PC kapalıyken mobilden atılan YouTube linkleri)
+    # ------------------------------------------------------------------
+    def pull_inbox_urls(self) -> list[str]:
+        if not self.is_active:
+            return []
+        doc = self._get_doc("inbox")
+        if not isinstance(doc, dict):
+            return []
+        raw = doc.get("urls")
+        if not isinstance(raw, list):
+            return []
+        return [str(u).strip() for u in raw if isinstance(u, str) and u.strip()][:100]
+
+    def clear_inbox_urls(self) -> bool:
+        if not self.is_active:
+            return False
+        return self._put_doc("inbox", {
+            "urls": [],
+            "updatedAt": int(time.time() * 1000),
+        })
+
+    # ------------------------------------------------------------------
+    # Firebase Birlikte Dinle Odaları (/rooms/{roomCode})
+    # ------------------------------------------------------------------
+    def _room_url(self, code: str) -> str:
+        clean = (code or "").strip().upper()
+        return (
+            f"{_FIRESTORE_BASE}/projects/{self.project_id}"
+            f"/databases/(default)/documents/rooms/{clean}"
+        )
+
+    def get_room(self, code: str) -> dict | None:
+        if not self.is_signed_in:
+            return None
+        token = self._ensure_id_token()
+        if not token:
+            return None
+        try:
+            resp = self._session.get(
+                self._room_url(code),
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=_HTTP_TIMEOUT,
+            )
+            if resp.status_code != 200:
+                return None
+            return _doc_to_dict(resp.json())
+        except requests.RequestException:
+            return None
+
+    def put_room(self, code: str, payload: dict) -> bool:
+        if not self.is_signed_in:
+            return False
+        token = self._ensure_id_token()
+        if not token:
+            return False
+        try:
+            resp = self._session.patch(
+                self._room_url(code),
+                headers={"Authorization": f"Bearer {token}"},
+                json=_dict_to_doc(payload),
+                timeout=_HTTP_TIMEOUT,
+            )
+            return resp.status_code == 200
+        except requests.RequestException:
+            return False
+
+
+def parse_inbox_entry(raw: str) -> tuple[str | None, str]:
+    """'playlist:ListeAdı|https://...' veya düz URL biçimini (hedef_liste, url) olarak ayrıştırır."""
+    s = (raw or "").strip()
+    if s.startswith("playlist:") and "|" in s:
+        head, url = s.split("|", 1)
+        pl = head[len("playlist:"):].strip()[:60]
+        return (pl or None), url.strip()
+    return None, s
 
     def mark_command_consumed(self, cmd: dict) -> bool:
         if not self.is_active or not isinstance(cmd, dict):

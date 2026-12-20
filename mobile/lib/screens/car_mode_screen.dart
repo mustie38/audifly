@@ -44,6 +44,27 @@ class CarModeScreen extends StatelessWidget {
               child: Column(
                 children: [
                   const Spacer(),
+                  if (controller.currentRadio != null) ...[
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: Colors.redAccent.withValues(alpha: 0.2),
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(color: Colors.redAccent),
+                      ),
+                      child: const Text(
+                        '● CANLI RADYO',
+                        style: TextStyle(
+                          color: Colors.redAccent,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 12,
+                          letterSpacing: 1,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                  ],
                   Text(
                     track?.title ?? 'Şarkı seçilmedi',
                     textAlign: TextAlign.center,

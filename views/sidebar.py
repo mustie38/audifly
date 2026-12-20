@@ -206,7 +206,6 @@ class SidebarWidget(QWidget):
             ("liked", "  Beğenilenler", "heart"),
             ("queue", "  Sırada", "queue"),
             ("downloads", "  İndirmeler", "download"),
-            ("profile", "  Profilim", "user"),
         )
         for key, label, ic_name in primary_nav:
             btn = QPushButton(label)

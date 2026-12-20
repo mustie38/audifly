@@ -7,7 +7,7 @@ rules_version = '2';
 // This security rules file assumes the following data structures:
 //
 // Collection: /users/{userId}/sync
-// Allowed Document IDs: 'library', 'playback', 'command', 'profile' (strictly enforced)
+// Allowed Document IDs: 'library', 'playback', 'command', 'profile', 'inbox' (strictly enforced)
 // Access: Strictly owner-only (request.auth != null && request.auth.uid == userId).
 //         No parent /users/{userId} document is required or exposed.
 //         Collection-wide list is denied; direct document get/create/update/delete only.
@@ -51,10 +51,34 @@ rules_version = '2';
 //   - bio: string (optional, max 200 chars) - Short profile biography
 //   - avatarEmoji: string (optional, max 16 chars) - Profile avatar emoji
 //   - avatarColor: string (optional, max 16 chars) - Profile avatar color token/hex
+//   - avatarPhoto: string (optional, max 35000 chars) - Base64/data-URI profile avatar photo
 //   - email: string (optional, max 200 chars) - Account email (PII, owner-only)
 //   - telegramBotToken: string (optional, max 200 chars) - Telegram cache bridge bot token (secret, owner-only)
 //   - telegramChatId: string (optional, max 64 chars) - Telegram cache bridge chat ID (owner-only)
 //   - createdAt: int (optional, >= 0) - Profile creation epoch timestamp
+//   - updatedAt: int (required, >= 0) - Last update epoch timestamp
+//
+// Document: /users/{userId}/sync/inbox
+// Fields:
+//   - urls: list (required, max 100 items) - Queued URLs synced across devices
+//   - updatedAt: int (required, >= 0) - Last update epoch timestamp
+//
+// Collection: /rooms/{roomCode}
+// Document ID: 6-character uppercase alphanumeric code (^[A-Z0-9]{6}$)
+// Access: Authenticated users only; direct get only (collection-wide list denied).
+//         Create requires hostUid == request.auth.uid; update preserves hostUid & code;
+//         delete is strictly host-only (resource.data.hostUid == request.auth.uid).
+// Fields:
+//   - code: string (required, immutable, 6 chars, ^[A-Z0-9]{6}$, must match roomCode) - Room join code
+//   - hostUid: string (required, immutable, 1..128 chars) - Firebase UID of room host
+//   - hostName: string (required, 1..60 chars) - Display name of room host
+//   - trackKey: string (optional, max 500 chars) - Canonical track identifier
+//   - title: string (optional, max 300 chars) - Current track title
+//   - artist: string (optional, max 300 chars) - Current track artist
+//   - playing: bool (required) - Whether room playback is active
+//   - positionMs: int (required, 0..86400000) - Current playback position in ms
+//   - members: list (optional, max 50 items) - Connected room members
+//   - messages: list (optional, max 50 items) - Recent room chat messages
 //   - updatedAt: int (required, >= 0) - Last update epoch timestamp
 //
 // ===============================================================
@@ -126,6 +150,11 @@ service cloud.firestore {
     // Validate optional non-negative integer field
     function isValidOptionalNonNegativeInt(data, field) {
       return !(field in data) || isValidNonNegativeInt(data[field]);
+    }
+
+    // Validate 6-character uppercase alphanumeric Listen Together room code
+    function isValidRoomCode(code) {
+      return code is string && code.size() == 6 && code.matches('^[A-Z0-9]{6}$');
     }
 
     // ===============================================================
@@ -221,6 +250,7 @@ service cloud.firestore {
                'bio',
                'avatarEmoji',
                'avatarColor',
+               'avatarPhoto',
                'email',
                'telegramBotToken',
                'telegramChatId',
@@ -236,10 +266,53 @@ service cloud.firestore {
              isValidOptionalString(data, 'bio', 200) &&
              isValidOptionalString(data, 'avatarEmoji', 16) &&
              isValidOptionalString(data, 'avatarColor', 16) &&
+             isValidOptionalString(data, 'avatarPhoto', 35000) &&
              isValidOptionalString(data, 'email', 200) &&
              isValidOptionalString(data, 'telegramBotToken', 200) &&
              isValidOptionalString(data, 'telegramChatId', 64) &&
              isValidOptionalNonNegativeInt(data, 'createdAt') &&
+             isValidNonNegativeInt(data.updatedAt);
+    }
+
+    function isValidInbox(data) {
+      return hasOnlyAllowedFields(['urls', 'updatedAt']) &&
+             hasRequiredFields(['urls', 'updatedAt']) &&
+             data.urls is list && data.urls.size() <= 100 &&
+             isValidNonNegativeInt(data.updatedAt);
+    }
+
+    function isValidRoom(data) {
+      return hasOnlyAllowedFields([
+               'code',
+               'hostUid',
+               'hostName',
+               'trackKey',
+               'title',
+               'artist',
+               'playing',
+               'positionMs',
+               'members',
+               'messages',
+               'updatedAt'
+             ]) &&
+             hasRequiredFields([
+               'code',
+               'hostUid',
+               'hostName',
+               'playing',
+               'positionMs',
+               'updatedAt'
+             ]) &&
+             isValidRoomCode(data.code) &&
+             data.hostUid is string && data.hostUid.size() >= 1 && data.hostUid.size() <= 128 &&
+             data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 60 &&
+             isValidOptionalString(data, 'trackKey', 500) &&
+             isValidOptionalString(data, 'title', 300) &&
+             isValidOptionalString(data, 'artist', 300) &&
+             data.playing is bool &&
+             data.positionMs is int && data.positionMs >= 0 && data.positionMs <= 86400000 &&
+             isValidOptionalList(data, 'members', 50) &&
+             isValidOptionalList(data, 'messages', 50) &&
              isValidNonNegativeInt(data.updatedAt);
     }
 
@@ -277,6 +350,32 @@ service cloud.firestore {
       allow create: if isOwner(userId) && isValidProfile(request.resource.data);
       allow update: if isOwner(userId) && isValidProfile(request.resource.data);
       allow delete: if isOwner(userId);
+    }
+
+    // Cross-device shared URL inbox queue (owner-only)
+    match /users/{userId}/sync/inbox {
+      allow get: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidInbox(request.resource.data);
+      allow update: if isOwner(userId) && isValidInbox(request.resource.data);
+      allow delete: if isOwner(userId);
+    }
+
+    // Authenticated Listen Together rooms (no collection-wide list)
+    match /rooms/{roomCode} {
+      allow get: if isAuthenticated() && isValidRoomCode(roomCode);
+      allow create: if isAuthenticated() &&
+                       isValidRoomCode(roomCode) &&
+                       isValidRoom(request.resource.data) &&
+                       request.resource.data.code == roomCode &&
+                       request.resource.data.hostUid == request.auth.uid;
+      allow update: if isAuthenticated() &&
+                       isValidRoomCode(roomCode) &&
+                       isValidRoom(request.resource.data) &&
+                       request.resource.data.code == resource.data.code &&
+                       request.resource.data.hostUid == resource.data.hostUid;
+      allow delete: if isAuthenticated() &&
+                       isValidRoomCode(roomCode) &&
+                       resource.data.hostUid == request.auth.uid;
     }
 
     // Default deny all other paths and operations

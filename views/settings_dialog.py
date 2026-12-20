@@ -1393,16 +1393,27 @@ class SettingsView(QWidget):
 
     def _on_tg_test_done(self, ok: bool, message: str):
         self.tg_test_btn.setEnabled(True)
-        if ok and not self.tg_enabled_check.isChecked():
-            self.tg_enabled_check.setChecked(True)
+        if ok:
+            if not self.tg_enabled_check.isChecked():
+                self.tg_enabled_check.setChecked(True)
+            self.settings["telegram_cache_enabled"] = True
+            self.settings["telegram_cache_bot_token"] = self.tg_token_edit.text().strip()
+            self.settings["telegram_cache_chat_id"] = self.tg_chat_id_edit.text().strip()
+            self._save_settings_file()
         prefix = "🟢 " if ok else "🔴 "
         self.tg_status_label.setText(prefix + message)
 
     def _sync_telegram_cache(self):
         if self._telegram_cache is None:
             return
-        self.settings["telegram_cache_bot_token"] = self.tg_token_edit.text().strip()
-        self.settings["telegram_cache_chat_id"] = self.tg_chat_id_edit.text().strip()
+        tok = self.tg_token_edit.text().strip()
+        cid = self.tg_chat_id_edit.text().strip()
+        self.settings["telegram_cache_bot_token"] = tok
+        self.settings["telegram_cache_chat_id"] = cid
+        if tok and cid:
+            self.settings["telegram_cache_enabled"] = True
+            self.tg_enabled_check.setChecked(True)
+            self._save_settings_file()
         self.tg_sync_btn.setEnabled(False)
         self.tg_status_label.setText("⏳ Telegram'dan indeks senkronize ediliyor…")
 

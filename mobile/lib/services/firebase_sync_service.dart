@@ -26,6 +26,7 @@ class RemoteProfile {
   final String bio;
   final String avatarEmoji;
   final String avatarColor;
+  final String avatarPhoto;
   final String email;
   final String telegramBotToken;
   final String telegramChatId;
@@ -36,6 +37,7 @@ class RemoteProfile {
     this.bio = '',
     this.avatarEmoji = '🎧',
     this.avatarColor = '#FF7A3D',
+    this.avatarPhoto = '',
     this.email = '',
     this.telegramBotToken = '',
     this.telegramChatId = '',
@@ -52,9 +54,58 @@ class RemoteProfile {
       avatarColor: (map['avatarColor'] ?? '').toString().trim().isEmpty
           ? '#FF7A3D'
           : (map['avatarColor'] ?? '').toString().trim(),
+      avatarPhoto: (map['avatarPhoto'] ?? '').toString().trim(),
       email: (map['email'] ?? '').toString().trim(),
       telegramBotToken: (map['telegramBotToken'] ?? '').toString().trim(),
       telegramChatId: (map['telegramChatId'] ?? '').toString().trim(),
+    );
+  }
+}
+
+class ListenRoomState {
+  final String code;
+  final String hostUid;
+  final String hostName;
+  final String trackKey;
+  final String title;
+  final String artist;
+  final bool playing;
+  final int positionMs;
+  final List<String> members;
+  final List<String> messages;
+  final int updatedAt;
+
+  const ListenRoomState({
+    required this.code,
+    required this.hostUid,
+    required this.hostName,
+    this.trackKey = '',
+    this.title = '',
+    this.artist = '',
+    this.playing = false,
+    this.positionMs = 0,
+    this.members = const [],
+    this.messages = const [],
+    this.updatedAt = 0,
+  });
+
+  factory ListenRoomState.fromMap(Map<String, dynamic> map) {
+    return ListenRoomState(
+      code: (map['code'] ?? '').toString().toUpperCase(),
+      hostUid: (map['hostUid'] ?? '').toString(),
+      hostName: (map['hostName'] ?? 'Ev Sahibi').toString(),
+      trackKey: (map['trackKey'] ?? '').toString(),
+      title: (map['title'] ?? '').toString(),
+      artist: (map['artist'] ?? '').toString(),
+      playing: map['playing'] == true,
+      positionMs: (map['positionMs'] as num?)?.toInt() ?? 0,
+      members: (map['members'] is List)
+          ? (map['members'] as List).map((e) => e.toString()).toList()
+          : const [],
+      messages: (map['messages'] is List)
+          ? (map['messages'] as List).map((e) => e.toString()).toList()
+          : const [],
+      updatedAt: (map['updatedAt'] as num?)?.toInt() ?? 0,
     );
   }
 }
@@ -627,6 +678,7 @@ h2{margin:0 0 8px;color:#FF7A3D}p{margin:0;color:#b8b0cc;font-size:14px}</style>
     String bio = '',
     String avatarEmoji = '',
     String avatarColor = '',
+    String avatarPhoto = '',
     String telegramBotToken = '',
     String telegramChatId = '',
   }) async {
@@ -650,6 +702,9 @@ h2{margin:0 0 8px;color:#FF7A3D}p{margin:0;color:#b8b0cc;font-size:14px}</style>
     }
     if (avatarColor.trim().isNotEmpty) {
       payload['avatarColor'] = _clampStr(avatarColor, 16);
+    }
+    if (avatarPhoto.trim().isNotEmpty && avatarPhoto.trim().length <= 35000) {
+      payload['avatarPhoto'] = avatarPhoto.trim();
     }
     if (telegramBotToken.trim().isNotEmpty) {
       payload['telegramBotToken'] = _clampStr(telegramBotToken, 200);
@@ -709,6 +764,134 @@ h2{margin:0 0 8px;color:#FF7A3D}p{margin:0;color:#b8b0cc;font-size:14px}</style>
       payload['volume'] = volume.clamp(0, 100);
     }
     return _putDoc('command', payload);
+  }
+
+  Future<Map<String, dynamic>?> pullCommand() async {
+    if (!isSignedIn) return null;
+    return _getDoc('command');
+  }
+
+  Future<bool> markCommandConsumed(Map<String, dynamic> cmd) async {
+    if (!isSignedIn) return false;
+    final payload = <String, dynamic>{
+      'id': _clampStr((cmd['id'] ?? 'cmd').toString(), 100),
+      'target': cmd['target'] == 'pc' ? 'pc' : 'mobile',
+      'action': (cmd['action'] ?? 'toggle').toString(),
+      'createdAt': (cmd['createdAt'] as num?)?.toInt() ?? 0,
+      'consumed': true,
+    };
+    if (cmd['trackKey'] is String && (cmd['trackKey'] as String).isNotEmpty) {
+      payload['trackKey'] = _clampStr(cmd['trackKey'] as String, 500);
+    }
+    if (cmd['positionMs'] is num) {
+      payload['positionMs'] = (cmd['positionMs'] as num).toInt().clamp(0, 86400000);
+    }
+    if (cmd['volume'] is num) {
+      payload['volume'] = (cmd['volume'] as num).toInt().clamp(0, 100);
+    }
+    return _putDoc('command', payload);
+  }
+
+  /// PC kapalıyken bile kaybolmayan çevrimdışı YouTube link kutusuna ekler.
+  Future<bool> enqueueInboxUrl(String url, {String? targetPlaylist}) async {
+    final clean = url.trim();
+    if (!isSignedIn || clean.isEmpty) return false;
+    final pl = (targetPlaylist ?? '').trim();
+    final entry = pl.isNotEmpty ? 'playlist:$pl|$clean' : clean;
+    final existing = await pullInboxUrls();
+    if (!existing.contains(entry)) {
+      existing.add(entry);
+    }
+    final trimmed = existing.length > 100
+        ? existing.sublist(existing.length - 100)
+        : existing;
+    return _putDoc('inbox', {
+      'urls': trimmed,
+      'updatedAt': DateTime.now().millisecondsSinceEpoch,
+    });
+  }
+
+  Future<List<String>> pullInboxUrls() async {
+    if (!isSignedIn) return <String>[];
+    final doc = await _getDoc('inbox');
+    final out = <String>[];
+    if (doc != null && doc['urls'] is List) {
+      for (final item in doc['urls'] as List) {
+        final s = item.toString().trim();
+        if (s.isNotEmpty && !out.contains(s)) out.add(s);
+      }
+    }
+    return out;
+  }
+
+  Future<bool> clearInboxUrls() async {
+    if (!isSignedIn) return false;
+    return _putDoc('inbox', {
+      'urls': <String>[],
+      'updatedAt': DateTime.now().millisecondsSinceEpoch,
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Firebase Birlikte Dinle Odaları (/rooms/{roomCode})
+  // ------------------------------------------------------------------
+  Uri _roomUri(String code) => Uri.parse(
+        '$_firestoreBase/projects/$projectId/databases/(default)/documents/rooms/${code.trim().toUpperCase()}',
+      );
+
+  Future<ListenRoomState?> getRoom(String code) async {
+    if (!isSignedIn) return null;
+    final clean = code.trim().toUpperCase();
+    if (clean.length != 6) return null;
+    final token = await _ensureIdToken();
+    if (token == null) return null;
+    try {
+      final res = await _http
+          .get(_roomUri(clean), headers: {'Authorization': 'Bearer $token'})
+          .timeout(_timeout);
+      if (res.statusCode != 200) return null;
+      return ListenRoomState.fromMap(
+        decodeFirestoreDoc(jsonDecode(res.body) as Map<String, dynamic>),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool> putRoom(ListenRoomState room) async {
+    if (!isSignedIn || room.code.length != 6) return false;
+    final token = await _ensureIdToken();
+    if (token == null) return false;
+    final payload = <String, dynamic>{
+      'code': room.code.toUpperCase(),
+      'hostUid': room.hostUid,
+      'hostName': _clampStr(room.hostName, 60),
+      'trackKey': _clampStr(room.trackKey, 500),
+      'title': _clampStr(room.title, 300),
+      'artist': _clampStr(room.artist, 300),
+      'playing': room.playing,
+      'positionMs': room.positionMs.clamp(0, 86400000),
+      'members': room.members.take(50).toList(),
+      'messages': room.messages.length > 50
+          ? room.messages.sublist(room.messages.length - 50)
+          : room.messages,
+      'updatedAt': DateTime.now().millisecondsSinceEpoch,
+    };
+    try {
+      final res = await _http
+          .patch(
+            _roomUri(room.code),
+            headers: {
+              'Authorization': 'Bearer $token',
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode(encodeFirestoreDoc(payload)),
+          )
+          .timeout(_timeout);
+      return res.statusCode == 200;
+    } catch (_) {
+      return false;
+    }
   }
 
   void dispose() => _http.close();

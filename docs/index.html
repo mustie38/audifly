@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Audifly — Masaüstü Müzik Deneyimi Yeniden Tasarlandı</title>
-  <meta name="description" content="Audifly: Ücretsiz, reklamsız, açık kaynak masaüstü müzik çalar. Audifly Connect QR kumanda, Slowed/Speed Up/Nightcore ses modları, Karaoke, Rainmeter Masaüstü Widget, Birlikte Dinle ve çevrimdışı indirme.">
+  <meta name="description" content="Audifly: Ücretsiz, reklamsız, açık kaynak Windows & Android müzik ekosistemi. Google ile Giriş, Firebase bulut senkronu, Telegram sınırsız ses arşivi, çift yönlü cihaz devri (Handoff), Android Ana Ekran Widget'ı, Slowed/Nightcore, Karaoke ve Birlikte Dinle.">
   <link rel="canonical" href="https://mustie38.github.io/audifly/">
   <link rel="icon" type="image/png" href="assets/favicon.png">
 
@@ -29,7 +29,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=0.8.2">
+  <link rel="stylesheet" href="style.css?v=0.9.1">
 </head>
 <body>
   <div class="scroll-progress" id="scrollProgress" aria-hidden="true"></div>
@@ -42,7 +42,7 @@
       <a class="brand" href="#top">
         <img class="brand-img" src="assets/favicon.png" alt="Audifly Logo" width="34" height="34">
         <span>Audifly</span>
-        <span class="ver-pill" id="navVersion">v0.8.0</span>
+        <span class="ver-pill" id="navVersion">v0.9.1</span>
       </a>
       <div class="nav-links">
         <a href="#screenshots" data-i18n="nav_screens">Ekran Görüntüleri</a>
@@ -83,17 +83,20 @@
       <div class="hero-copy">
         <div class="hero-badge">
           <span class="dot"></span>
-          <span data-i18n="hero_badge">Açık Kaynak • %100 Ücretsiz • Sıfır Reklam</span>
+          <span data-i18n="hero_badge">Windows + Android • %100 Ücretsiz • Sıfır Reklam</span>
         </div>
-        <h1 data-i18n="hero_title">Masaüstü müzik deneyimi, <span class="grad-text">sınırlar olmadan.</span></h1>
+        <h1 data-i18n="hero_title">PC ve Android müzik deneyimi, <span class="grad-text">sınırlar olmadan.</span></h1>
         <p class="hero-sub" data-i18n="hero_sub">
-          YouTube ve Spotify listelerini tek yerde topla; çevrimdışı dinle, tek tıkla <strong>Slowed / Speed Up / Nightcore</strong> yap, telefonundan QR ile yönet ve arkadaşlarınla aynı anda dinle.
+          Google hesabınla PC ve telefonunu tek kütüphanede birleştir; <strong>Telegram sınırsız ses arşivi</strong> ile 0 MB yer kaplayarak akıt, tek tıkla <strong>Slowed / Speed Up / Nightcore</strong> yap, 4G'den bile PC'yi yönet ve arkadaşlarınla aynı anda dinle.
         </p>
 
         <div class="hero-cta">
           <a class="btn btn-primary btn-lg" id="heroDownload" href="https://github.com/mustie38/audifly/releases/latest" target="_blank" rel="noopener">
             <span class="dl-icon">⬇</span>
             <span data-i18n="btn_download_win">Windows için İndir (.exe)</span>
+          </a>
+          <a class="btn btn-ghost btn-lg" href="https://github.com/mustie38/audifly/actions/workflows/android-apk.yml" target="_blank" rel="noopener" data-i18n="btn_download_android">
+            📱 Android APK
           </a>
           <a class="btn btn-ghost btn-lg" href="#modes" data-i18n="btn_try_audio">
             🎧 Ses Modlarını Dene
@@ -103,7 +106,7 @@
         <!-- İNDİRME ŞEFFAFLIK ŞERİDİ (Sürüm, Boyut, Kurulum Tipi, SHA-256) -->
         <div class="dl-meta glass" id="downloadMeta">
           <div class="dl-meta-row">
-            <span class="dl-tag" id="metaVersion">v0.8.0</span>
+            <span class="dl-tag" id="metaVersion">v0.9.1</span>
             <span id="metaType" data-i18n="meta_type">Windows 10/11 (64-bit) Kurulum (.exe)</span>
             <span>•</span>
             <span id="metaSize">~85 MB</span>
@@ -166,12 +169,12 @@
         <div class="stat-lbl" data-i18n="stat_eq">Canlı EQ, Vokal Ayırma & 6 Ses Modu</div>
       </div>
       <div class="stat-item glass">
-        <div class="stat-val">QR</div>
-        <div class="stat-lbl" data-i18n="stat_connect">Uygulamasız Telefon Web Kumandası</div>
+        <div class="stat-val">PC + Android</div>
+        <div class="stat-lbl" data-i18n="stat_connect">Firebase Bulut Senkronu & Çift Yönlü Handoff</div>
       </div>
       <div class="stat-item glass">
-        <div class="stat-val">405+</div>
-        <div class="stat-lbl" data-i18n="stat_tests">Otomatik test ile doğrulanmış kalite</div>
+        <div class="stat-val">440+</div>
+        <div class="stat-lbl" data-i18n="stat_tests">PC & Mobil otomatik test ile doğrulanmış kalite</div>
       </div>
     </section>
 
@@ -267,7 +270,26 @@
 
       <div class="bento">
         <article class="card bento-wide glass">
+          <div class="card-icon ic-purple">🔥</div>
+          <h3 data-i18n="f7_title">Firebase Bulut Senkronu, Google Giriş & Özel Profil</h3>
+          <p data-i18n="f7_desc">Tek tıkla <strong>Google ile Giriş Yap</strong>: çalma listelerin, beğenilerin, dinlenme istatistiklerin, <strong>özel profil fotoğrafın</strong> ve Telegram köprün PC ile Android arasında anında eşitlenir. Wi-Fi şartı olmadan 4G/5G'den bile PC'yi kontrol et ve şarkıyı kaldığın saniyeden diğer cihaza devret (<strong>Handoff</strong>).</p>
+          <div class="card-tags"><span>Google Sign-In</span><span>4G/5G PC Kumanda</span><span>Çift Yönlü Handoff</span><span>Özel Profil Fotoğrafı</span></div>
+        </article>
+
+        <article class="card glass">
           <div class="card-icon ic-green">📱</div>
+          <h3 data-i18n="f8_title">Audifly Mobile (Android) & Ana Ekran Widget'ı</h3>
+          <p data-i18n="f8_desc">Telefonuna yer kaplamadan (0 MB) doğrudan Telegram'dan akıt! 5-Band EQ + Bass Boost, Araba Modu, Canlı Radyo, uygulama içi YouTube Arama, <strong>Audifly Wrapped Hikayeleri</strong>, otomatik güncelleme uyarısı ve <strong>4×1 Ana Ekran Widget'ı</strong>.</p>
+        </article>
+
+        <article class="card glass">
+          <div class="card-icon ic-blue">✈️</div>
+          <h3 data-i18n="f9_title">Telegram Sınırsız Ses Arşivi & Çevrimdışı Kutu</h3>
+          <p data-i18n="f9_desc">Dinlediğin şarkılar otomatik olarak kendi özel Telegram grubuna yedeklenir. PC kapalıyken telefondan gönderdiğin YouTube şarkı ve playlist linkleri <strong>Firebase Inbox</strong>'ta bekler; PC açıldığı an otomatik indirilip telefonuna düşer.</p>
+        </article>
+
+        <article class="card bento-wide glass">
+          <div class="card-icon ic-green">📡</div>
           <h3 data-i18n="f1_title">Audifly Connect — QR Kodlu Telefon Kumandası</h3>
           <p data-i18n="f1_desc">Telefonundan QR kodu okut; hiçbir uygulama indirmeden tarayıcıdan albüm kapağını gör, şarkı değiştir, sesi ayarla, kuyruğu ve tüm çalma listelerini koltuktan yönet.</p>
           <div class="card-tags"><span>Yerel Wi-Fi</span><span>Token Korumalı</span><span>iOS & Android</span></div>
@@ -293,8 +315,8 @@
 
         <article class="card glass">
           <div class="card-icon ic-amber">👥</div>
-          <h3 data-i18n="f5_title">Birlikte Dinle (Anlık Oda Senkronu)</h3>
-          <p data-i18n="f5_desc">Arkadaşlarınla şifreli oda kur; ortak şarkı kuyruğu, canlı sohbet, emoji tepkileri ve milisaniye hassasiyetinde senkronize müzik keyfi.</p>
+          <h3 data-i18n="f5_title">Birlikte Dinle (PC ↔ Android Ortak Oda)</h3>
+          <p data-i18n="f5_desc">6 haneli oda koduyla (<code>AF82K1</code>) arkadaşlarınla veya PC + Android cihazların arasında eşzamanlı şarkı takibi ve canlı sohbet keyfi.</p>
         </article>
 
         <article class="card bento-wide glass">
@@ -320,8 +342,8 @@
         </div>
         <div class="step glass">
           <div class="step-num">2</div>
-          <h3 data-i18n="s2_title">Hesapsız Hızlı Başla</h3>
-          <p data-i18n="s2_desc">İlk açılışta şifre oluşturmak zorunda değilsin: <strong>⚡ Hesapsız Hızlı Başla</strong>'ya tıkla ve anında müziğe geç.</p>
+          <h3 data-i18n="s2_title">Google ile Giriş Yap & Profilini Oluştur</h3>
+          <p data-i18n="s2_desc">İlk açılışta tek tıkla <strong>🌐 Google ile Giriş Yap</strong>, kullanıcı adını ve profil fotoğrafını seç — PC ve Android otomatik eşitlensin.</p>
         </div>
         <div class="step glass">
           <div class="step-num">3</div>
@@ -352,7 +374,11 @@
         </details>
         <details class="faq glass">
           <summary data-i18n="q4">Audifly Connect (Telefon Kumandası) nasıl çalışır?</summary>
-          <p data-i18n="a4">Uygulamadaki 📱 telefon ikonuna tıkladığında bilgisayarında yerel bir Wi-Fi kumanda sayfası açılır. Telefonunla QR kodu okutman yeterli; bilgisayar ve telefon aynı Wi-Fi/modem ağında olmalıdır.</p>
+          <p data-i18n="a4">Uygulamadaki 📱 telefon ikonuna tıkladığında bilgisayarında yerel bir Wi-Fi kumanda sayfası açılır. Ayrıca Audifly Mobile (Android) uygulamasında aynı Google hesabıyla giriş yaparsan 4G/5G'den bile PC'yi yönetebilir ve şarkıyı cihazlar arası aktarabilirsin.</p>
+        </details>
+        <details class="faq glass">
+          <summary data-i18n="q5">Android uygulaması ve Telegram Bulut Arşivi nasıl çalışır?</summary>
+          <p data-i18n="a5">PC'de bir kez kendi özel Telegram grubunu bağladığında dinlediğin şarkılar oraya ücretsiz yedeklenir. Telefonda sadece aynı Google hesabıyla giriş yapman yeterli — Telegram ayarların ve tüm şarkıların telefona otomatik gelir, üstelik telefonda yer kaplamadan doğrudan akıtılır.</p>
         </details>
       </div>
     </section>
@@ -390,6 +416,6 @@
   <!-- BACK TO TOP -->
   <button class="back-to-top" id="backToTop" aria-label="Yukarı çık" title="Yukarı çık">↑</button>
 
-  <script src="app.js?v=0.8.2"></script>
+  <script src="app.js?v=0.9.1"></script>
 </body>
 </html>

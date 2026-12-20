@@ -15,6 +15,7 @@ import 'firebase_sync_service.dart';
 import 'lyrics_service.dart';
 import 'radio_service.dart';
 import 'telegram_service.dart';
+import 'update_service.dart';
 import 'youtube_search_service.dart';
 
 enum AudiflyRepeatMode { off, all, one }
@@ -55,6 +56,7 @@ class AudioController extends ChangeNotifier {
   static const _kFbBio = 'firebase_bio_v1';
   static const _kFbAvatarEmoji = 'firebase_avatar_emoji_v1';
   static const _kFbAvatarColor = 'firebase_avatar_color_v1';
+  static const _kFbAvatarPhoto = 'firebase_avatar_photo_v1';
   static const _kFbRefreshToken = 'firebase_refresh_token_v1';
   static const _shareChannel = MethodChannel('com.mustiefly.audifly/share');
 
@@ -72,6 +74,7 @@ class AudioController extends ChangeNotifier {
   final MobileRadioService radio;
   final FirebaseSyncService firebase;
   final MobileYouTubeSearchService youtubeSearch;
+  final MobileUpdateService updater;
   final FlutterSecureStorage _secureStorage;
   final AndroidEqualizer equalizer = AndroidEqualizer();
   final AndroidLoudnessEnhancer loudness = AndroidLoudnessEnhancer();
@@ -86,6 +89,8 @@ class AudioController extends ChangeNotifier {
   final List<AudiflyTrack> upNextQueue = [];
   int _currentIndex = -1;
   int _playGeneration = 0;
+  int _completedHandledGen = -1;
+  DateTime? _lastRepeatOneAt;
   int _syncGeneration = 0;
   int _fadeGen = 0;
   AudiflyTrack? _currentTrackOverride;
@@ -113,6 +118,7 @@ class AudioController extends ChangeNotifier {
   int _pendingResumeMs = 0;
   Timer? _sessionSaveTimer;
   Timer? _fbPushTimer;
+  Timer? _fbPbTimer;
   Timer? _fbPollTimer;
   RemotePlaybackState? remotePlayback;
   bool isFirebaseSyncing = false;
@@ -121,6 +127,11 @@ class AudioController extends ChangeNotifier {
   String profileBio = '';
   String profileAvatarEmoji = '🎧';
   String profileAvatarColor = '#FF7A3D';
+  String profileAvatarPhoto = '';
+  MobileUpdateInfo? availableUpdate;
+  List<String> pendingInboxUrls = [];
+  int _lastPcLibraryTs = 0;
+  String _lastMobileCmdId = '';
   int _lastLocalLibraryEditMs = 0;
   final Set<String> _prefetching = {};
 
@@ -146,6 +157,7 @@ class AudioController extends ChangeNotifier {
     MobileRadioService? radioService,
     FirebaseSyncService? firebaseService,
     MobileYouTubeSearchService? youtubeSearchService,
+    MobileUpdateService? updateService,
     FlutterSecureStorage? secureStorage,
     AudioPlayer? audioPlayer,
   })  : telegram = telegramService ?? TelegramService(),
@@ -153,6 +165,7 @@ class AudioController extends ChangeNotifier {
         radio = radioService ?? MobileRadioService(),
         firebase = firebaseService ?? FirebaseSyncService(),
         youtubeSearch = youtubeSearchService ?? MobileYouTubeSearchService(),
+        updater = updateService ?? MobileUpdateService(),
         _secureStorage = secureStorage ?? const FlutterSecureStorage() {
     player = audioPlayer ??
         AudioPlayer(
@@ -161,16 +174,19 @@ class AudioController extends ChangeNotifier {
     _stateSub = player.playerStateStream.listen((state) {
       if (state.playing) {
         _lastListenTick ??= DateTime.now();
+        _scheduleMobilePlaybackPush(playing: true);
       } else {
         _flushListenDelta();
         if (state.processingState == ProcessingState.idle ||
             state.processingState == ProcessingState.ready) {
           _persistSessionState();
+          _scheduleMobilePlaybackPush(playing: false);
         }
       }
       if (state.processingState == ProcessingState.completed) {
         _handleTrackCompleted();
       }
+      _pushWidgetState();
       notifyListeners();
     });
     _playerErrorSub = player.playbackEventStream.listen(
@@ -405,6 +421,7 @@ class AudioController extends ChangeNotifier {
     profileBio = prefs.getString(_kFbBio) ?? '';
     profileAvatarEmoji = prefs.getString(_kFbAvatarEmoji) ?? '🎧';
     profileAvatarColor = prefs.getString(_kFbAvatarColor) ?? '#FF7A3D';
+    profileAvatarPhoto = prefs.getString(_kFbAvatarPhoto) ?? '';
     String fbRt = '';
     try {
       fbRt = (await _secureStorage.read(key: _kFbRefreshToken)) ?? '';
@@ -421,13 +438,65 @@ class AudioController extends ChangeNotifier {
     if (isConfigured) {
       _silentStartupSync();
     }
+    unawaited(checkForUpdates());
   }
+
+  Future<void> checkForUpdates() async {
+    final info = await updater.checkForUpdate();
+    if (info != null) {
+      availableUpdate = info;
+      notifyListeners();
+    }
+  }
+
+  Future<bool> openExternalUrl(String url) async {
+    try {
+      final ok = await _shareChannel.invokeMethod<bool>('openUrl', url);
+      return ok == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<String?> pickAvatarPhotoFromGallery() async {
+    try {
+      return await _shareChannel.invokeMethod<String>('pickAvatarPhoto');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _pushWidgetState() {
+    final cur = currentTrack;
+    try {
+      unawaited(
+        _shareChannel.invokeMethod<void>('updateWidget', {
+          'title': cur?.title ?? 'Audifly',
+          'artist': (cur != null && cur.artist.isNotEmpty)
+              ? cur.artist
+              : 'Müzik Özgürlüktür',
+          'playing': player.playing,
+        }).catchError((_) {}),
+      );
+    } catch (_) {}
+  }
+
+  Map<String, String> _knownArtistsMap() => {
+        for (final t in allArchiveTracks)
+          if (t.artist.trim().isNotEmpty &&
+              t.artist.trim() != 'Bilinmeyen Sanatçı')
+            t.trackId: t.artist.trim(),
+      };
 
   Future<void> _silentStartupSync() async {
     final gen = ++_syncGeneration;
     try {
       final before = allArchiveTracks.length;
-      final res = await telegram.syncFromTelegram(botToken, chatId);
+      final res = await telegram.syncFromTelegram(
+        botToken,
+        chatId,
+        knownArtists: _knownArtistsMap(),
+      );
       if (gen != _syncGeneration) return; // Daha yeni bir manuel sync başladı
       if (res.ok) {
         _rawPlaylists = res.playlists;
@@ -588,6 +657,15 @@ class AudioController extends ChangeNotifier {
     _shareChannel.setMethodCallHandler((call) async {
       if (call.method == 'onSharedText' && call.arguments is String) {
         await handleSharedText(call.arguments as String);
+      } else if (call.method == 'onWidgetAction' && call.arguments is String) {
+        final act = call.arguments as String;
+        if (act == 'toggle') {
+          await togglePlayPause();
+        } else if (act == 'next') {
+          await playNext();
+        } else if (act == 'prev') {
+          await playPrevious();
+        }
       }
     });
     try {
@@ -601,17 +679,51 @@ class AudioController extends ChangeNotifier {
     }
   }
 
+  /// YouTube şarkı/playlist linkini PC Audifly'a gönderir.
+  /// Önce Firebase çevrimdışı inbox'a yazar (PC kapalıyken bile kaybolmaz ve
+  /// Telegram'ın bot-kendi-mesajını-okuyamama kısıtına takılmaz).
+  Future<bool> sendYouTubeLinkToPc(String url, {String? targetPlaylist}) async {
+    final clean = url.trim();
+    if (clean.isEmpty) return false;
+    bool ok = false;
+    if (firebase.isSignedIn) {
+      ok = await firebase.enqueueInboxUrl(clean, targetPlaylist: targetPlaylist);
+      if (ok) {
+        final pl = (targetPlaylist ?? '').trim();
+        final entry = pl.isNotEmpty ? 'playlist:$pl|$clean' : clean;
+        if (!pendingInboxUrls.contains(entry)) {
+          pendingInboxUrls = [...pendingInboxUrls, entry];
+          notifyListeners();
+        }
+      }
+    }
+    if (isConfigured) {
+      final tgOk = await telegram.sendLinkToGroup(botToken, chatId, clean);
+      ok = ok || tgOk;
+    }
+    return ok;
+  }
+
+  Future<void> clearPendingInbox() async {
+    if (!firebase.isSignedIn) return;
+    if (await firebase.clearInboxUrls()) {
+      pendingInboxUrls = [];
+      statusBanner = '🧹 Bekleyen PC kuyruğu temizlendi.';
+      notifyListeners();
+    }
+  }
+
   Future<void> handleSharedText(String sharedText) async {
     final text = sharedText.trim();
     if (text.isEmpty) return;
-    if (!isConfigured) {
-      statusBanner = 'Önce Ayarlar\'dan Telegram Bot Token ve Chat ID gir.';
+    if (!isConfigured && !firebase.isSignedIn) {
+      statusBanner = 'Önce Ayarlar\'dan Google veya Telegram girişi yap.';
       notifyListeners();
       return;
     }
-    final ok = await telegram.sendLinkToGroup(botToken, chatId, text);
+    final ok = await sendYouTubeLinkToPc(text);
     statusBanner = ok
-        ? '📲 Paylaşılan link Telegram grubuna gönderildi!'
+        ? '📲 Link PC kuyruğuna eklendi — PC açılınca otomatik indirilecek!'
         : '🔴 Paylaşılan link gönderilemedi.';
     notifyListeners();
   }
@@ -714,15 +826,17 @@ class AudioController extends ChangeNotifier {
             ? Uri.tryParse(station.favicon!)
             : null,
       );
-      await player.setAudioSource(
-        AudioSource.uri(Uri.parse(station.streamUrl), tag: tag),
-      );
+      await player
+          .setAudioSource(
+            AudioSource.uri(Uri.parse(station.streamUrl), tag: tag),
+          )
+          .timeout(const Duration(seconds: 20));
       if (gen != _playGeneration) return;
       await player.setSpeed(1.0);
       await player.setPitch(1.0);
       _fadeGen++;
       await player.setVolume(1.0);
-      await player.play();
+      unawaited(player.play());
       statusBanner = '📻 Canlı: ${station.name}';
     } catch (e) {
       if (gen == _playGeneration) {
@@ -860,7 +974,11 @@ class AudioController extends ChangeNotifier {
     statusBanner = 'Telegram\'dan senkronize ediliyor…';
     notifyListeners();
     try {
-      final res = await telegram.syncFromTelegram(botToken, chatId);
+      final res = await telegram.syncFromTelegram(
+        botToken,
+        chatId,
+        knownArtists: _knownArtistsMap(),
+      );
       if (gen != _syncGeneration) return res;
       if (res.ok) {
         _rawPlaylists = res.playlists;
@@ -960,7 +1078,9 @@ class AudioController extends ChangeNotifier {
         return;
       }
 
-      await player.setAudioSource(source);
+      await player
+          .setAudioSource(source)
+          .timeout(const Duration(seconds: 25));
       if (gen != _playGeneration) return;
       await _applySpeedModeToPlayer();
       _fadeGen++;
@@ -970,7 +1090,8 @@ class AudioController extends ChangeNotifier {
         _pendingResumeMs = 0;
         await player.seek(Duration(milliseconds: seekMs));
       }
-      await player.play();
+      // just_audio'da play() şarkı bitene kadar tamamlanmaz; asla await edilmemeli!
+      unawaited(player.play());
       _recordRecent(track);
       if (autoCacheOnPlay) _prefetchNext();
     } catch (e) {
@@ -1016,10 +1137,15 @@ class AudioController extends ChangeNotifier {
     if (isLoadingTrack) return;
     if (player.playing) {
       final fgen = ++_fadeGen;
-      await _fadeVolume(1.0, 0.0, const Duration(milliseconds: 150), fgen);
-      if (fgen != _fadeGen) return;
-      await player.pause();
-      await player.setVolume(1.0);
+      try {
+        await _fadeVolume(1.0, 0.0, const Duration(milliseconds: 120), fgen);
+        if (fgen != _fadeGen) return;
+        await player.pause();
+      } finally {
+        try {
+          await player.setVolume(1.0);
+        } catch (_) {}
+      }
       _flushListenDelta();
       _persistSessionState();
     } else if (currentTrack != null) {
@@ -1028,9 +1154,17 @@ class AudioController extends ChangeNotifier {
         return;
       }
       final fgen = ++_fadeGen;
-      await player.setVolume(0.0);
-      await player.play();
-      await _fadeVolume(0.0, 1.0, const Duration(milliseconds: 180), fgen);
+      try {
+        await player.setVolume(0.0);
+        unawaited(player.play());
+        await _fadeVolume(0.0, 1.0, const Duration(milliseconds: 150), fgen);
+      } finally {
+        if (fgen == _fadeGen) {
+          try {
+            await player.setVolume(1.0);
+          } catch (_) {}
+        }
+      }
     }
     notifyListeners();
   }
@@ -1137,7 +1271,7 @@ class AudioController extends ChangeNotifier {
     }
     _sleepUntil = DateTime.now().add(duration);
     statusBanner = '🌙 Uyku zamanlayıcısı: ${duration.inMinutes} dk';
-    _sleepTimer = Timer.periodic(const Duration(seconds: 1), (_) async {
+    _sleepTimer = Timer.periodic(const Duration(seconds: 5), (_) async {
       if (_sleepUntil == null) return;
       if (DateTime.now().isAfter(_sleepUntil!)) {
         _sleepTimer?.cancel();
@@ -1163,6 +1297,13 @@ class AudioController extends ChangeNotifier {
   }
 
   Future<void> _handleTrackCompleted() async {
+    if (isLoadingTrack) return;
+    final now = DateTime.now();
+    if (_lastRepeatOneAt != null &&
+        now.difference(_lastRepeatOneAt!) < const Duration(milliseconds: 800)) {
+      return;
+    }
+    _lastRepeatOneAt = now;
     if (currentRadio != null) {
       statusBanner = '📻 Radyo yayını kesildi: ${currentRadio!.name}';
       notifyListeners();
@@ -1177,9 +1318,11 @@ class AudioController extends ChangeNotifier {
     }
     if (repeatMode == AudiflyRepeatMode.one) {
       await player.seek(Duration.zero);
-      await player.play();
+      unawaited(player.play());
       return;
     }
+    if (_completedHandledGen == _playGeneration) return;
+    _completedHandledGen = _playGeneration;
     await playNext();
   }
 
@@ -1325,16 +1468,21 @@ class AudioController extends ChangeNotifier {
     required String bio,
     required String avatarEmoji,
     required String avatarColor,
+    String? avatarPhoto,
   }) async {
     profileDisplayName = displayName.trim();
     profileBio = bio.trim();
     profileAvatarEmoji = avatarEmoji.trim().isEmpty ? '🎧' : avatarEmoji.trim();
     profileAvatarColor = avatarColor.trim().isEmpty ? '#FF7A3D' : avatarColor.trim();
+    if (avatarPhoto != null) {
+      profileAvatarPhoto = avatarPhoto.trim();
+    }
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_kFbDisplayName, profileDisplayName);
     await prefs.setString(_kFbBio, profileBio);
     await prefs.setString(_kFbAvatarEmoji, profileAvatarEmoji);
     await prefs.setString(_kFbAvatarColor, profileAvatarColor);
+    await prefs.setString(_kFbAvatarPhoto, profileAvatarPhoto);
     notifyListeners();
     if (firebase.isSignedIn && firebaseUsername.isNotEmpty) {
       return firebase.pushProfile(
@@ -1343,6 +1491,7 @@ class AudioController extends ChangeNotifier {
         bio: profileBio,
         avatarEmoji: profileAvatarEmoji,
         avatarColor: profileAvatarColor,
+        avatarPhoto: profileAvatarPhoto,
         telegramBotToken: botToken,
         telegramChatId: chatId,
       );
@@ -1359,12 +1508,14 @@ class AudioController extends ChangeNotifier {
     if (p.bio.isNotEmpty) profileBio = p.bio;
     profileAvatarEmoji = p.avatarEmoji;
     profileAvatarColor = p.avatarColor;
+    if (p.avatarPhoto.isNotEmpty) profileAvatarPhoto = p.avatarPhoto;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_kFbUsername, firebaseUsername);
     await prefs.setString(_kFbDisplayName, profileDisplayName);
     await prefs.setString(_kFbBio, profileBio);
     await prefs.setString(_kFbAvatarEmoji, profileAvatarEmoji);
     await prefs.setString(_kFbAvatarColor, profileAvatarColor);
+    await prefs.setString(_kFbAvatarPhoto, profileAvatarPhoto);
 
     // Hesaba tanımlı Telegram köprü bilgileri bulutta varsa otomatik uygula ve şarkıları çek!
     if (p.telegramBotToken.isNotEmpty && p.telegramChatId.isNotEmpty) {
@@ -1417,6 +1568,26 @@ class AudioController extends ChangeNotifier {
     });
   }
 
+  void _scheduleMobilePlaybackPush({required bool playing}) {
+    if (!firebase.isSignedIn || currentRadio != null) return;
+    final cur = currentTrack;
+    if (cur == null) return;
+    _fbPbTimer?.cancel();
+    _fbPbTimer = Timer(const Duration(milliseconds: 1200), () {
+      if (!firebase.isSignedIn || currentRadio != null) return;
+      final t = currentTrack;
+      if (t == null) return;
+      unawaited(firebase.pushPlayback(
+        title: t.title,
+        artist: t.artist,
+        trackKey: t.trackId,
+        playing: playing,
+        positionMs: player.position.inMilliseconds,
+        durationMs: (player.duration ?? Duration.zero).inMilliseconds,
+      ));
+    });
+  }
+
   Future<void> _pollFirebaseBackground() async {
     if (!firebase.isSignedIn) return;
     try {
@@ -1440,9 +1611,44 @@ class AudioController extends ChangeNotifier {
         );
       }
 
+      // PC'den gelen mobil kumanda komutu (ör. PC devraldığında telefonu duraklat)
+      final cmd = await firebase.pullCommand();
+      if (cmd != null &&
+          cmd['target'] == 'mobile' &&
+          cmd['consumed'] != true) {
+        final cid = (cmd['id'] ?? '').toString();
+        final createdAt = (cmd['createdAt'] as num?)?.toInt() ?? 0;
+        final ageMs = DateTime.now().millisecondsSinceEpoch - createdAt;
+        if (cid.isNotEmpty && cid != _lastMobileCmdId && ageMs < 60 * 1000) {
+          _lastMobileCmdId = cid;
+          await firebase.markCommandConsumed(cmd);
+          final act = (cmd['action'] ?? '').toString();
+          if (act == 'toggle' && player.playing) {
+            await player.pause();
+            statusBanner = '🖥️ Şarkı PC\'ye devredildi.';
+          } else if (act == 'next') {
+            await playNext();
+          } else if (act == 'prev') {
+            await playPrevious();
+          }
+        }
+      }
+
+      final prevPendingCount = pendingInboxUrls.length;
+      pendingInboxUrls = await firebase.pullInboxUrls();
+      bool shouldRefreshTelegram =
+          prevPendingCount > 0 && pendingInboxUrls.isEmpty;
+
       final remoteLib = await firebase.pullLibrary();
       if (remoteLib != null && remoteLib.updatedBy == 'pc') {
         await _mergeRemoteLibrary(remoteLib);
+        if (_lastPcLibraryTs > 0 && remoteLib.updatedAt > _lastPcLibraryTs) {
+          shouldRefreshTelegram = true;
+        }
+        _lastPcLibraryTs = remoteLib.updatedAt;
+      }
+      if (shouldRefreshTelegram && isConfigured) {
+        unawaited(_silentStartupSync());
       }
       notifyListeners();
     } catch (_) {}
@@ -1553,7 +1759,9 @@ class AudioController extends ChangeNotifier {
     }
     await playFromPlaylist(all, idx);
     if (pb.positionMs > 3000) {
-      await player.seek(Duration(milliseconds: pb.positionMs));
+      try {
+        await player.seek(Duration(milliseconds: pb.positionMs));
+      } catch (_) {}
     }
   }
 
@@ -1594,11 +1802,29 @@ class AudioController extends ChangeNotifier {
         label: '${track.title} (PC\'de çal)',
       );
 
+  /// Telefonda çalan şarkıyı kaldığı saniyeden PC'ye devredip telefonu duraklatır.
+  Future<bool> handoffCurrentTrackToPc() async {
+    final cur = currentTrack;
+    if (cur == null || currentRadio != null) return false;
+    final posMs = player.position.inMilliseconds;
+    final ok = await sendPcCommand(
+      'play_track',
+      trackKey: cur.trackId,
+      positionMs: posMs,
+      label: '${cur.title} PC\'ye aktarıldı',
+    );
+    if (ok && player.playing) {
+      await player.pause();
+    }
+    return ok;
+  }
+
   @override
   void dispose() {
     _sessionSaveTimer?.cancel();
     _sleepTimer?.cancel();
     _fbPushTimer?.cancel();
+    _fbPbTimer?.cancel();
     _fbPollTimer?.cancel();
     _stateSub?.cancel();
     _playerErrorSub?.cancel();
@@ -1608,6 +1834,7 @@ class AudioController extends ChangeNotifier {
     radio.dispose();
     firebase.dispose();
     youtubeSearch.dispose();
+    updater.dispose();
     super.dispose();
   }
 }

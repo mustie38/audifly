@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../models/track.dart';
 import '../services/audio_controller.dart';
+import 'wrapped_screen.dart';
 
 class StatsScreen extends StatelessWidget {
   final AudioController controller;
@@ -46,6 +47,68 @@ class StatsScreen extends StatelessWidget {
     final body = ListView(
         padding: const EdgeInsets.all(16),
         children: [
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: theme.surface,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: Colors.white10),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  controller.isFirebaseSignedIn
+                      ? Icons.cloud_done_rounded
+                      : Icons.cloud_off_rounded,
+                  color: controller.isFirebaseSignedIn
+                      ? const Color(0xFF34D399)
+                      : Colors.white38,
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        controller.isFirebaseSignedIn
+                            ? 'Bulut Senkron Aktif${controller.firebaseUsername.isNotEmpty ? " (@${controller.firebaseUsername})" : ""}'
+                            : 'Bulut Senkron Kapalı',
+                        style: const TextStyle(
+                            fontWeight: FontWeight.w700, fontSize: 13.5),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        'Arşiv: ${allTracks.length} • Çevrimdışı: ${controller.cachedTrackIds.length} • PC Bekleyen: ${controller.pendingInboxUrls.length}',
+                        style: const TextStyle(
+                            color: Colors.white60, fontSize: 11.5),
+                      ),
+                    ],
+                  ),
+                ),
+                if (controller.isFirebaseSignedIn)
+                  IconButton(
+                    tooltip: 'Şimdi Eşitle',
+                    icon: const Icon(Icons.sync, size: 20),
+                    onPressed: () => controller.syncWithFirebase(silent: false),
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton.tonalIcon(
+              onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => WrappedScreen(controller: controller),
+                ),
+              ),
+              icon: const Icon(Icons.auto_awesome),
+              label: const Text('🎁 Audifly Wrapped Hikayeni Aç'),
+            ),
+          ),
+          const SizedBox(height: 12),
           Row(
             children: [
               Expanded(

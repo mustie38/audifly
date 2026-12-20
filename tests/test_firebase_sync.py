@@ -112,3 +112,16 @@ def test_google_user_username_suggestion_and_creation(tmp_path, monkeypatch):
     assert settings["firebase_sync_enabled"] is True
     assert settings["firebase_uid"] == "uid_12345"
     assert settings["firebase_email"] == "mustafa@gmail.com"
+
+
+def test_parse_inbox_entry_with_and_without_target_playlist():
+    from mustiefly_qt.services.firebase_sync import parse_inbox_entry
+
+    assert parse_inbox_entry("https://youtu.be/dQw4w9WgXcQ") == (
+        None,
+        "https://youtu.be/dQw4w9WgXcQ",
+    )
+    assert parse_inbox_entry("playlist:Gece Sürüşü|https://youtu.be/dQw4w9WgXcQ") == (
+        "Gece Sürüşü",
+        "https://youtu.be/dQw4w9WgXcQ",
+    )
