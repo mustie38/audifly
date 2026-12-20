@@ -32,6 +32,7 @@ class TopBar(QFrame):
     wrappedRequested = Signal()
     paletteRequested = Signal()
     connectRequested = Signal()
+    roomRequested = Signal()
     profileRequested = Signal()
 
     def __init__(self, username: str = "", parent=None):
@@ -88,6 +89,7 @@ class TopBar(QFrame):
         quick_tools = (
             ("sliders", "Ses & Ekolayzer", self.equalizerRequested),
             ("lyrics", "Sözler Paneli", self.lyricsRequested),
+            ("user", "Birlikte Dinle (PC ↔ Android Bulut Oda)", self.roomRequested),
             ("phone", "Audifly Connect (Telefon Kumandası)", self.connectRequested),
             ("mini_player", "Masaüstü Şeffaf Widget'ı", self.miniPlayerRequested),
             ("diagnostics", "Sorun Bildir / Tanılama", self.reportRequested),

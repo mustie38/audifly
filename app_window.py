@@ -305,6 +305,8 @@ class MainWindow(QMainWindow):
         self.profile_view.logoutRequested.connect(self._logout_account)
         self.profile_view.profileAppearanceChanged.connect(self.top_bar.set_profile_appearance)
         self.top_bar.profileRequested.connect(self.show_profile_view)
+        self.top_bar.roomRequested.connect(self._open_firebase_room)
+        self._fb_room_dialog = None
 
         self.view_stack = QStackedWidget()
         self.view_stack.addWidget(self.home_view)      # index 0
@@ -1298,6 +1300,24 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"{emoji}  {name}", 4000)
 
     def _open_listen_together(self):
+        self._open_firebase_room()
+
+    def _open_firebase_room(self):
+        from mustiefly_qt.views.firebase_room_dialog import FirebaseRoomDialog
+        if self._fb_room_dialog is None:
+            self._fb_room_dialog = FirebaseRoomDialog(
+                self.firebase_sync,
+                self.store,
+                self.playback,
+                self.username,
+                self.settings,
+                parent=self,
+            )
+        self._fb_room_dialog.show()
+        self._fb_room_dialog.raise_()
+        self._fb_room_dialog.activateWindow()
+
+    def _open_legacy_listen_together(self):
         self._listen_unread = 0
         self._update_room_indicator()
         if self._listen_dialog is None:
@@ -2193,6 +2213,8 @@ class MainWindow(QMainWindow):
             self._lyrics_window.close()
         if self._karaoke_view is not None:
             self._karaoke_view.close()
+        if getattr(self, "_fb_room_dialog", None) is not None:
+            self._fb_room_dialog.close()
         if hasattr(self, "hud_overlay") and self.hud_overlay is not None:
             self.hud_overlay.close()
         self._media_keys.stop()

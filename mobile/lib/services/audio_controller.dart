@@ -8,6 +8,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:just_audio_background/just_audio_background.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
 import '../models/app_theme.dart';
 import '../models/track.dart';
@@ -850,6 +851,88 @@ class AudioController extends ChangeNotifier {
     }
   }
 
+  /// Misafir cihazda Telegram arşivi olmadan doğrudan YouTube ID üzerinden ses akışı çalar
+  /// (ör. farklı hesaptaki bir arkadaşla Birlikte Dinle odası).
+  Future<bool> playYouTubeDirect(
+    String videoId, {
+    String title = '',
+    String artist = '',
+    int startPositionMs = 0,
+    bool autoPlay = true,
+  }) async {
+    final cleanId = videoId.trim();
+    if (!RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(cleanId)) return false;
+    final gen = ++_playGeneration;
+    _pendingResumeMs = 0;
+    currentRadio = null;
+    final displayTitle = title.trim().isNotEmpty ? title.trim() : 'Oda Şarkısı';
+    final displayArtist = artist.trim().isNotEmpty ? artist.trim() : 'Audifly Oda';
+    final thumb = 'https://i.ytimg.com/vi/$cleanId/hqdefault.jpg';
+    _currentTrackOverride = AudiflyTrack(
+      trackId: cleanId,
+      fileId: '',
+      title: displayTitle,
+      artist: displayArtist,
+      thumbnailUrl: thumb,
+    );
+    isLoadingTrack = true;
+    statusBanner = '🎵 Oda şarkısı yükleniyor: $displayTitle';
+    notifyListeners();
+    final yt = YoutubeExplode();
+    try {
+      final manifest = await yt.videos.streamsClient
+          .getManifest(cleanId)
+          .timeout(const Duration(seconds: 20));
+      if (gen != _playGeneration) return false;
+      final audioStreams = manifest.audioOnly;
+      Uri? streamUri;
+      if (audioStreams.isNotEmpty) {
+        streamUri = audioStreams.withHighestBitrate().url;
+      } else if (manifest.muxed.isNotEmpty) {
+        streamUri = manifest.muxed.withHighestBitrate().url;
+      }
+      if (streamUri == null) {
+        statusBanner = '🔴 YouTube ses akışı bulunamadı.';
+        return false;
+      }
+      final tag = MediaItem(
+        id: cleanId,
+        title: displayTitle,
+        artist: displayArtist,
+        artUri: Uri.tryParse(thumb),
+      );
+      await player
+          .setAudioSource(AudioSource.uri(streamUri, tag: tag))
+          .timeout(const Duration(seconds: 25));
+      if (gen != _playGeneration) return false;
+      await player.setSpeed(1.0);
+      await player.setPitch(1.0);
+      _fadeGen++;
+      await player.setVolume(1.0);
+      if (startPositionMs > 3000) {
+        try {
+          await player.seek(Duration(milliseconds: startPositionMs));
+        } catch (_) {}
+      }
+      if (autoPlay) {
+        unawaited(player.play());
+      }
+      statusBanner = '👥 Oda: $displayTitle';
+      return true;
+    } catch (_) {
+      if (gen == _playGeneration) {
+        statusBanner = '🔴 Oda şarkısı açılamadı: $displayTitle';
+      }
+      return false;
+    } finally {
+      yt.close();
+      if (gen == _playGeneration) {
+        isLoadingTrack = false;
+        notifyListeners();
+      }
+    }
+  }
+
   Future<void> deleteSingleOfflineCache(AudiflyTrack track) async {
     final ok = await telegram.deleteCachedFile(track.trackId);
     if (ok) {
@@ -1577,6 +1660,9 @@ class AudioController extends ChangeNotifier {
       if (!firebase.isSignedIn || currentRadio != null) return;
       final t = currentTrack;
       if (t == null) return;
+      if (activeRoom != null && isRoomHost) {
+        unawaited(_pollRoomOnce());
+      }
       unawaited(firebase.pushPlayback(
         title: t.title,
         artist: t.artist,
@@ -1819,8 +1905,252 @@ class AudioController extends ChangeNotifier {
     return ok;
   }
 
+  // --- Birlikte Dinle (Firebase Bulut Oda — arka planda kalıcı) ---
+  ListenRoomState? activeRoom;
+  bool isRoomHost = false;
+  bool isRoomBusy = false;
+  String roomStatus = '';
+  Timer? _roomPollTimer;
+  String _lastSyncedRoomTrackKey = '';
+
+  String get _roomDisplayName {
+    if (profileDisplayName.isNotEmpty) return profileDisplayName;
+    if (firebaseUsername.isNotEmpty) return '@$firebaseUsername';
+    return 'Dinleyici';
+  }
+
+  String _generateRoomCode() {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    return List.generate(6, (_) => chars[_rng.nextInt(chars.length)]).join();
+  }
+
+  Future<bool> createListenRoom() async {
+    if (!isFirebaseSignedIn) {
+      roomStatus = 'Önce Ayarlar\'dan Google/Firebase girişi yap.';
+      notifyListeners();
+      return false;
+    }
+    isRoomBusy = true;
+    roomStatus = '⏳ Oda oluşturuluyor…';
+    notifyListeners();
+    final code = _generateRoomCode();
+    final cur = currentTrack;
+    final me = _roomDisplayName;
+    final room = ListenRoomState(
+      code: code,
+      hostUid: firebase.uid,
+      hostName: me,
+      trackKey: cur?.trackId ?? '',
+      title: cur?.title ?? '',
+      artist: cur?.artist ?? '',
+      playing: isPlaying,
+      positionMs: player.position.inMilliseconds,
+      members: [me],
+      messages: ['🎵 $me odayı kurdu!'],
+    );
+    final ok = await firebase.putRoom(room);
+    isRoomBusy = false;
+    if (ok) {
+      activeRoom = room;
+      isRoomHost = true;
+      _lastSyncedRoomTrackKey = '';
+      roomStatus = '🟢 Oda hazır: $code';
+      _startRoomPolling();
+    } else {
+      roomStatus = '🔴 Oda oluşturulamadı.';
+    }
+    notifyListeners();
+    return ok;
+  }
+
+  Future<bool> joinListenRoom(String rawCode) async {
+    final code = rawCode.trim().toUpperCase();
+    if (code.length != 6) {
+      roomStatus = '6 haneli oda kodunu gir (ör. AF82K1).';
+      notifyListeners();
+      return false;
+    }
+    if (!isFirebaseSignedIn) {
+      roomStatus = 'Önce Ayarlar\'dan Google/Firebase girişi yap.';
+      notifyListeners();
+      return false;
+    }
+    isRoomBusy = true;
+    roomStatus = '⏳ Odaya katılınıyor…';
+    notifyListeners();
+    final existing = await firebase.getRoom(code);
+    if (existing == null) {
+      isRoomBusy = false;
+      roomStatus = '🔴 "$code" kodlu oda bulunamadı.';
+      notifyListeners();
+      return false;
+    }
+    final me = _roomDisplayName;
+    final updatedMembers = [...existing.members];
+    if (!updatedMembers.contains(me)) updatedMembers.add(me);
+    final updatedMsgs = [...existing.messages, '👋 $me odaya katıldı!'];
+    final joined = ListenRoomState(
+      code: existing.code,
+      hostUid: existing.hostUid,
+      hostName: existing.hostName,
+      trackKey: existing.trackKey,
+      title: existing.title,
+      artist: existing.artist,
+      playing: existing.playing,
+      positionMs: existing.positionMs,
+      members: updatedMembers,
+      messages: updatedMsgs,
+    );
+    await firebase.putRoom(joined);
+    isRoomBusy = false;
+    activeRoom = joined;
+    isRoomHost = false;
+    _lastSyncedRoomTrackKey = '';
+    roomStatus = '🟢 Odaya katıldın: $code';
+    notifyListeners();
+    _startRoomPolling();
+    unawaited(_syncGuestRoomPlayback(joined));
+    return true;
+  }
+
+  void _startRoomPolling() {
+    _roomPollTimer?.cancel();
+    _roomPollTimer = Timer.periodic(
+      const Duration(seconds: 4),
+      (_) => unawaited(_pollRoomOnce()),
+    );
+  }
+
+  Future<void> _pollRoomOnce() async {
+    final r = activeRoom;
+    if (r == null) return;
+    if (isRoomHost) {
+      final cur = currentTrack;
+      final latest = await firebase.getRoom(r.code);
+      if (activeRoom == null || activeRoom!.code != r.code) return;
+      final updated = ListenRoomState(
+        code: r.code,
+        hostUid: r.hostUid,
+        hostName: r.hostName,
+        trackKey: cur?.trackId ?? '',
+        title: cur?.title ?? '',
+        artist: cur?.artist ?? '',
+        playing: isPlaying,
+        positionMs: player.position.inMilliseconds,
+        members: latest?.members ?? r.members,
+        messages: latest?.messages ?? r.messages,
+      );
+      await firebase.putRoom(updated);
+      if (activeRoom != null && activeRoom!.code == r.code) {
+        activeRoom = updated;
+        notifyListeners();
+      }
+    } else {
+      final latest = await firebase.getRoom(r.code);
+      if (latest != null && activeRoom != null && activeRoom!.code == r.code) {
+        activeRoom = latest;
+        notifyListeners();
+        await _syncGuestRoomPlayback(latest);
+      }
+    }
+  }
+
+  Future<void> _syncGuestRoomPlayback(ListenRoomState room) async {
+    final tkey = room.trackKey.trim();
+    final titleLow = room.title.trim().toLowerCase();
+    if (tkey.isEmpty && titleLow.isEmpty) return;
+    final syncId = tkey.isNotEmpty ? tkey : 'title:$titleLow';
+    if (syncId != _lastSyncedRoomTrackKey) {
+      final all = allArchiveTracks;
+      var idx = tkey.isNotEmpty
+          ? all.indexWhere((t) => t.trackId == tkey)
+          : -1;
+      if (idx < 0 && titleLow.isNotEmpty) {
+        idx = all.indexWhere((t) => t.title.trim().toLowerCase() == titleLow);
+      }
+      if (idx >= 0) {
+        _lastSyncedRoomTrackKey = syncId;
+        await playFromPlaylist(all, idx);
+        if (room.positionMs > 3000) {
+          try {
+            await player.seek(Duration(milliseconds: room.positionMs));
+          } catch (_) {}
+        }
+        if (!room.playing && isPlaying) {
+          await player.pause();
+        }
+        roomStatus = '🟢 Senkronize: ${all[idx].title}';
+        notifyListeners();
+        return;
+      } else if (RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(tkey)) {
+        _lastSyncedRoomTrackKey = syncId;
+        roomStatus = '⏳ YouTube üzerinden bağlanılıyor: ${room.title}';
+        notifyListeners();
+        final ok = await playYouTubeDirect(
+          tkey,
+          title: room.title,
+          artist: room.artist,
+          startPositionMs: room.positionMs,
+          autoPlay: room.playing,
+        );
+        roomStatus = ok
+            ? '🟢 Canlı senkronize: ${room.title}'
+            : '🔴 Şarkı çalınamadı: ${room.title}';
+        if (!ok) {
+          _lastSyncedRoomTrackKey = '';
+        }
+        notifyListeners();
+        return;
+      } else {
+        roomStatus =
+            '⚠️ "${room.title.isNotEmpty ? room.title : tkey}" bu cihazda çalınamadı.';
+        notifyListeners();
+        return;
+      }
+    }
+    if (!room.playing && isPlaying) {
+      await player.pause();
+    } else if (room.playing && !isPlaying) {
+      unawaited(player.play());
+    }
+  }
+
+  Future<void> sendRoomMessage(String rawText) async {
+    final r = activeRoom;
+    final text = rawText.trim();
+    if (r == null || text.isEmpty) return;
+    final latest = await firebase.getRoom(r.code) ?? r;
+    if (activeRoom == null || activeRoom!.code != r.code) return;
+    final updated = ListenRoomState(
+      code: latest.code,
+      hostUid: latest.hostUid,
+      hostName: latest.hostName,
+      trackKey: latest.trackKey,
+      title: latest.title,
+      artist: latest.artist,
+      playing: latest.playing,
+      positionMs: latest.positionMs,
+      members: latest.members,
+      messages: [...latest.messages, '$_roomDisplayName: $text'],
+    );
+    activeRoom = updated;
+    notifyListeners();
+    await firebase.putRoom(updated);
+  }
+
+  void leaveListenRoom() {
+    _roomPollTimer?.cancel();
+    _roomPollTimer = null;
+    activeRoom = null;
+    isRoomHost = false;
+    _lastSyncedRoomTrackKey = '';
+    roomStatus = 'Odadan ayrıldın.';
+    notifyListeners();
+  }
+
   @override
   void dispose() {
+    _roomPollTimer?.cancel();
     _sessionSaveTimer?.cancel();
     _sleepTimer?.cancel();
     _fbPushTimer?.cancel();

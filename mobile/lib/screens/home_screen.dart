@@ -790,6 +790,48 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
               ),
+            if (ctrl.activeRoom != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+                child: Material(
+                  color: const Color(0xFF2E1065),
+                  borderRadius: BorderRadius.circular(12),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: () => Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => ListenRoomScreen(controller: ctrl),
+                      ),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 8),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.groups_rounded,
+                              size: 17, color: Color(0xFFC4B5FD)),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Oda: ${ctrl.activeRoom!.code} (${ctrl.isRoomHost ? "👑 Ev Sahibi" : "🎧 Misafir"})',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  fontSize: 12, fontWeight: FontWeight.w700),
+                            ),
+                          ),
+                          const Text(
+                            'Odaya Dön',
+                            style: TextStyle(
+                                fontSize: 11.5, color: Color(0xFFC4B5FD)),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             if (ctrl.pendingInboxUrls.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
