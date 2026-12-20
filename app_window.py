@@ -187,7 +187,7 @@ class MainWindow(QMainWindow):
         self._mobile_handoff_state: dict | None = None
         self.store.playlistsChanged.connect(self._schedule_fb_push)
         self.playback.telegramCacheChanged.connect(self._schedule_fb_push)
-        self.playback.trackChanged.connect(lambda *_a: self._schedule_fb_playback_push())
+        self.playback.songStarted.connect(lambda *_a: self._schedule_fb_playback_push())
         self.playback.playStateChanged.connect(lambda *_a: self._schedule_fb_playback_push())
         if self.firebase_sync.is_active:
             QTimer.singleShot(3500, self._fb_periodic_sync_bg)
