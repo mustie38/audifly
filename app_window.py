@@ -7,7 +7,7 @@ from dataclasses import replace
 from PySide6.QtCore import Qt, QPropertyAnimation, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QGraphicsOpacityEffect, QHBoxLayout, QLineEdit,
+    QApplication, QComboBox, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QMenuBar, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
     QStackedWidget, QTextEdit, QVBoxLayout, QWidget, QSystemTrayIcon, QMenu,
 )
